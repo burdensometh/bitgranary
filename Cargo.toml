@@ -1,0 +1,17 @@
+[package]
+name = "bitgranary"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "Persistent column segments and three-valued bitmap filtering"
+license = "MIT"
+
+[profile.release]
+overflow-checks = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bench]]
+name = "filter"
+harness = false
