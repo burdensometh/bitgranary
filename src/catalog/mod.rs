@@ -3,7 +3,7 @@ mod disk;
 mod manifest;
 mod write;
 
-pub use write::{AppendReport, Checkpoint, Fault};
+pub use write::{AppendReport, Checkpoint, ExtendEnumReport, Fault};
 
 use crate::predicate::{self, SegmentPlan, TruthResult};
 use crate::segments::{IndexFile, LiveFile, read_segment};

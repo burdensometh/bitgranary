@@ -142,6 +142,37 @@ impl Column {
         self.domain.as_ref()
     }
 
+    /// Adds labels to the domain of an enum column, returning the newly admitted ones.
+    ///
+    /// Labels that are already part of the domain are ignored so that a repeated
+    /// extension is a no-op. The domain is left untouched when any label is invalid.
+    pub(crate) fn extend_domain<I, S>(&mut self, labels: I) -> Result<Vec<String>>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let Some(domain) = self.domain.as_ref() else {
+            return Err(Error::invalid(format!(
+                "column {} is not an enum column",
+                self.name
+            )));
+        };
+        let mut candidate = domain.clone();
+        for label in labels {
+            let label = label.into();
+            if label.len() > MAX_TEXT_BYTES {
+                return Err(Error::invalid("invalid enum label"));
+            }
+            if !candidate.contains(&label) && candidate.len() == MAX_ENUM_VALUES {
+                return Err(Error::invalid("enum domain exceeds v1 label limit"));
+            }
+            candidate.insert(label);
+        }
+        let added: Vec<String> = candidate.difference(domain).cloned().collect();
+        self.domain = Some(candidate);
+        Ok(added)
+    }
+
     pub(crate) fn check(&self, value: &Value) -> Result<()> {
         match value {
             Value::Null if self.nullable => Ok(()),
@@ -206,6 +237,16 @@ impl Schema {
             .iter()
             .position(|column| column.name == name)
             .ok_or_else(|| Error::invalid(format!("unknown column {name:?}")))
+    }
+
+    /// Admits new labels into one enum column and reports the labels that became available.
+    pub(crate) fn extend_enum<I, S>(&mut self, column: &str, labels: I) -> Result<Vec<String>>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let index = self.resolve(column)?;
+        self.columns[index].extend_domain(labels.into_iter().map(Into::into))
     }
 
     pub fn validate_row(&self, row: &[Value]) -> Result<()> {

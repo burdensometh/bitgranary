@@ -42,12 +42,16 @@ pub(super) enum Command {
         column: String,
         generation: Option<Generation>,
     },
-    Schema,
+    Schema(Option<Generation>),
     Generations,
     BuildIndex {
         segment: u64,
         column: String,
         options: WriteOptions,
+    },
+    ExtendEnum {
+        column: String,
+        labels: Vec<String>,
     },
     Delete {
         rows: Vec<RowId>,
@@ -174,9 +178,11 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<Command> {
             }
         }
         "schema" | "generations" => {
-            input.finish()?;
+            let (options, _) = input.read_options(false, false)?;
             if name == "schema" {
-                Command::Schema
+                Command::Schema(options.generation)
+            } else if options.generation.is_some() {
+                return Err(invalid("generations does not accept --generation"));
             } else {
                 Command::Generations
             }
@@ -199,6 +205,20 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<Command> {
                 .collect::<Result<_>>()?;
             let options = input.write_options(false, false, Change::Delete)?.fault;
             Command::Delete { rows, options }
+        }
+        "extend-enum" => {
+            let column = input.text("enum column")?;
+            let labels = input
+                .remaining
+                .map(|word| {
+                    word.into_string()
+                        .map_err(|_| invalid("enum label must be UTF-8"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if labels.is_empty() {
+                return Err(invalid("extend-enum needs at least one label"));
+            }
+            Command::ExtendEnum { column, labels }
         }
         "rewrite" => {
             let segment = input.value("segment ID")?;
@@ -323,14 +343,6 @@ impl Args {
                     .map_err(|_| invalid("option must be UTF-8"))
             })
             .transpose()
-    }
-
-    fn finish(mut self) -> Result<()> {
-        if self.remaining.next().is_some() {
-            Err(invalid("unexpected trailing argument"))
-        } else {
-            Ok(())
-        }
     }
 
     fn read_options(

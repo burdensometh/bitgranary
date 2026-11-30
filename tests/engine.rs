@@ -331,3 +331,183 @@ fn building_index_on_existing_rows_uses_current_live_mask() {
     );
     assert_eq!(snapshot.query(&expr, Mode::Scan).unwrap().ids, vec![3, 6]);
 }
+
+fn enum_schema() -> Schema {
+    Schema::new(vec![
+        Column::new("id", Kind::Integer, false).unwrap(),
+        Column::enumeration("city", false, ["east".to_owned(), "west".to_owned()]).unwrap(),
+    ])
+    .unwrap()
+}
+
+fn enum_db(path: &Path) -> Engine {
+    let db = Engine::create(path, enum_schema()).unwrap();
+    db.ingest(Input::new(b"1\teast\n2\twest\n"), Some("city"), Fault::None)
+        .unwrap();
+    db.ingest(
+        Input::new(b"3\twest\n4\teast\n5\teast\n"),
+        Some("city"),
+        Fault::None,
+    )
+    .unwrap();
+    db
+}
+
+#[test]
+fn extend_enum_admits_labels_and_keeps_text_equality_per_segment() {
+    let tmp = Temp::new();
+    let db = enum_db(&tmp.db());
+    // Segments assign local codes in first-appearance order, so 'east' is code 0 in
+    // segment 1 and code 1 in segment 2. Equality must still resolve by text globally.
+    assert_eq!(
+        db.snapshot()
+            .unwrap()
+            .query(&Expr::parse("city = 'east'").unwrap(), Mode::RequireIndex)
+            .unwrap()
+            .ids,
+        vec![1, 4, 5]
+    );
+    let report = db
+        .extend_enum("city", ["north".to_owned(), "south".to_owned()])
+        .unwrap();
+    assert_eq!(report.generation, 3);
+    assert_eq!(report.added, vec!["north".to_owned(), "south".to_owned()]);
+    assert_eq!(
+        report.labels,
+        vec![
+            "east".to_owned(),
+            "north".to_owned(),
+            "south".to_owned(),
+            "west".to_owned()
+        ]
+    );
+    let appended = db
+        .ingest(
+            Input::new(b"6\tnorth\n7\tsouth\n8\teast\n"),
+            Some("city"),
+            Fault::None,
+        )
+        .unwrap();
+    assert_eq!(appended.first_row, 6);
+    let view = db.snapshot().unwrap();
+    let expr = Expr::parse("city = 'east'").unwrap();
+    assert_eq!(
+        view.query(&expr, Mode::RequireIndex).unwrap().ids,
+        vec![1, 4, 5, 8]
+    );
+    assert_eq!(
+        view.query(&Expr::parse("city = 'north'").unwrap(), Mode::RequireIndex)
+            .unwrap()
+            .ids,
+        vec![6]
+    );
+}
+
+#[test]
+fn retained_generation_keeps_the_original_enum_domain_and_results() {
+    let tmp = Temp::new();
+    let path = tmp.db();
+    let db = enum_db(&path);
+    let old = db.snapshot().unwrap();
+    let old_labels: Vec<_> = old.schema().columns()[1]
+        .enum_values()
+        .unwrap()
+        .iter()
+        .cloned()
+        .collect();
+    assert_eq!(old_labels, vec!["east".to_owned(), "west".to_owned()]);
+    db.delete(&[4], Fault::None).unwrap();
+    db.extend_enum("city", ["north".to_owned()]).unwrap();
+    // The pinned snapshot still reports the old domain and the pre-delete results.
+    assert_eq!(old.generation(), 2);
+    assert_eq!(
+        old.schema().columns()[1]
+            .enum_values()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec!["east".to_owned(), "west".to_owned()]
+    );
+    assert_eq!(
+        old.query(&Expr::eq("city", "east"), Mode::Auto)
+            .unwrap()
+            .ids,
+        vec![1, 4, 5]
+    );
+    drop(old);
+    drop(db);
+    // Reopening at a retained generation also shows the original label set.
+    let db = Engine::open(path).unwrap();
+    let retained = db.snapshot_at(2).unwrap();
+    assert_eq!(
+        retained.schema().columns()[1]
+            .enum_values()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec!["east".to_owned(), "west".to_owned()]
+    );
+    assert_eq!(
+        retained
+            .query(&Expr::eq("city", "east"), Mode::Auto)
+            .unwrap()
+            .ids,
+        vec![1, 4, 5]
+    );
+    assert!(
+        retained.schema().columns()[1]
+            .enum_values()
+            .unwrap()
+            .get("north")
+            .is_none()
+    );
+}
+
+#[test]
+fn out_of_domain_batch_after_extension_is_rejected_atomically() {
+    let tmp = Temp::new();
+    let db = enum_db(&tmp.db());
+    let before = db.snapshot().unwrap();
+    let next_row = before.next_row();
+    drop(before);
+    db.extend_enum("city", ["north".to_owned()]).unwrap();
+    let after_extend = db.snapshot().unwrap();
+    let extended_generation = after_extend.generation();
+    let extended_row = after_extend.next_row();
+    drop(after_extend);
+    // A batch mixing an admitted label with an out-of-domain value must be rejected whole.
+    let refused = db.ingest(
+        Input::new(b"6\tnorth\n7\teast\n8\tsouth\n9\teast\n"),
+        Some("city"),
+        Fault::None,
+    );
+    assert!(refused.is_err());
+    let after_fail = db.snapshot().unwrap();
+    assert_eq!(after_fail.generation(), extended_generation);
+    assert_eq!(after_fail.next_row(), extended_row);
+    assert_eq!(next_row, extended_row);
+    assert!(
+        after_fail
+            .query(&Expr::eq("city", "north"), Mode::Auto)
+            .unwrap()
+            .ids
+            .is_empty()
+    );
+}
+
+#[test]
+fn extending_a_non_enum_or_repeating_labels_is_stable() {
+    let tmp = Temp::new();
+    let db = enum_db(&tmp.db());
+    assert!(db.extend_enum("id", ["north".to_owned()]).is_err());
+    assert!(db.extend_enum("missing", ["north".to_owned()]).is_err());
+    let first = db.extend_enum("city", ["north".to_owned()]).unwrap();
+    let repeat = db
+        .extend_enum("city", ["north".to_owned(), "east".to_owned()])
+        .unwrap();
+    assert!(repeat.added.is_empty());
+    assert_eq!(repeat.generation, first.generation);
+    assert_eq!(first.added, vec!["north".to_owned()]);
+}

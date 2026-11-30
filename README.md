@@ -18,6 +18,7 @@ bin=target/debug/bitgranary
 db=$(mktemp -d)/demo
 "$bin" "$db" init 'score:int?' 'city:enum?=east,west'
 "$bin" "$db" append fixtures/demo.tsv --index score
+"$bin" "$db" extend-enum city north south
 "$bin" "$db" explain "score >= 8 AND city = 'west'"
 "$bin" "$db" query "score >= 8 AND city = 'west'"
 "$bin" "$db" classify "score >= 8 AND city = 'west'" --mode scan
@@ -40,9 +41,11 @@ Only TRUE rows enter a `query` result. `classify` prints the sorted row IDs in a
 
 A writer synchronizes new immutable artifacts and a manifest before replacing `CURRENT`. One process at a time owns a database directory. Within that process, cloned `Engine` handles share one writer and can serve independent `Snapshot` leases. A snapshot refers to one manifest throughout its lifetime. A row ID is assigned at append and never changes when postings are rewritten. `delete` operates on one segment per call. Duplicate positive IDs in that segment are harmless and an already-dead row produces no new generation.
 
+An enum column's label set is fixed when the database is created, but it can grow in place. `extend-enum <column> <label>...` (library: `Engine::extend_enum`) admits additional labels by publishing a schema-only generation; no segment, live mask or index byte is rewritten, so readers keep serving the previous manifest without interruption. A retained snapshot, a reopened `--generation`, and the schema it reports keep the label set they were written with and the query results they produced. Extending with labels that already exist is a no-op and consumes no generation, and a rejected extension (unknown column, non-enum column, over-long label or domain overflow) leaves `CURRENT` unchanged. Appending a batch after an extension still validates every row against the current domain, so a batch containing any out-of-domain value is rejected whole: neither the generation nor the next row ID advances.
+
 Use `--generation <n>` on read commands to read a retained generation. A CLI cursor continuation has the form `v1:<generation>:<last-row>`. Use the same expression and pass the received token with `--from`. In-process cursors hold their snapshot open. A serialized token identifies a position in a retained generation. `sweep --keep <n>` preserves the latest generation, the requested recent history and active in-process leases.
 
-The public library entry points are `Engine::create`, `Engine::open`, `append`, `ingest`, `build_index`, `delete`, `rewrite` and `sweep`. Read via `snapshot` or `snapshot_at`, then use `query`, `classify`, `explain`, `row`, `cursor`, `verify` or layout inspection. `Engine::resume` reloads a retained cursor position.
+The public library entry points are `Engine::create`, `Engine::open`, `append`, `ingest`, `extend_enum`, `build_index`, `delete`, `rewrite` and `sweep`. Read via `snapshot` or `snapshot_at`, then use `query`, `classify`, `explain`, `row`, `cursor`, `verify` or layout inspection. `Engine::resume` reloads a retained cursor position.
 
 ## Controlled interruption
 

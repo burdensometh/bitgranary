@@ -20,6 +20,8 @@ if [[ ! -x "$bin" ]]; then
 fi
 step init 'score:int?' 'city:enum?=east,west'
 step append fixtures/demo.tsv --index score
+step extend-enum city north south
+step schema
 step verify
 step explain "$expr"
 step query "$expr"

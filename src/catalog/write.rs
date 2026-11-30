@@ -89,6 +89,14 @@ pub struct AppendReport {
     pub total_bytes_written: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtendEnumReport {
+    pub generation: Generation,
+    pub column: String,
+    pub added: Vec<String>,
+    pub labels: Vec<String>,
+}
+
 impl Engine {
     pub fn append(
         &self,
@@ -171,6 +179,43 @@ impl Engine {
             first_row: page.first_row,
             row_count: page.count,
             total_bytes_written: written,
+        })
+    }
+
+    /// Adds labels to an existing text enum column without rewriting any segment or index.
+    ///
+    /// The new domain is published in a fresh schema-only generation. Retained manifests keep
+    /// the label set they were written with, and no artifact bytes change. Extending with labels
+    /// that are already present is a no-op. A rejected extension consumes no generation.
+    pub fn extend_enum<I, S>(&self, column: &str, labels: I) -> Result<ExtendEnumReport>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut state = self.state()?;
+        let mut schema = state.latest.schema.clone();
+        let added = schema.extend_enum(column, labels)?;
+        let labels = schema.columns()[schema.resolve(column)?]
+            .enum_values()
+            .map(|labels| labels.iter().cloned().collect())
+            .unwrap_or_default();
+        if added.is_empty() {
+            return Ok(ExtendEnumReport {
+                generation: state.latest.generation,
+                column: column.to_owned(),
+                added,
+                labels,
+            });
+        }
+        let mut manifest = next_manifest(&mut state)?;
+        manifest.schema = schema;
+        let generation = manifest.generation;
+        self.publish(&mut state, manifest, Fault::None)?;
+        Ok(ExtendEnumReport {
+            generation,
+            column: column.to_owned(),
+            added,
+            labels,
         })
     }
 

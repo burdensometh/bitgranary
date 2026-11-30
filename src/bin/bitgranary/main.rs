@@ -31,6 +31,7 @@ Commands:
   schema                    Inspect declared columns and enum labels
   generations               Print retained generation numbers
   build-index <seg> <col>   Build or replace one segment's index
+  extend-enum <col> <label>...  Admit new labels for an existing enum column
   delete <id,id,...>        Mark rows in one segment dead
   rewrite <seg>             Recompress the segment's index
   sweep [--keep <n>]        Reclaim files unreachable from retained generations
@@ -260,8 +261,15 @@ fn execute(path: &Path, command: Command, output: &mut impl Write) -> Result<()>
             )?;
             write_dictionary(output, snapshot.dictionary(segment, &column)?)?;
         }
-        Command::Schema => {
-            for column in engine.snapshot()?.schema().columns() {
+        Command::Schema(generation) => {
+            let snapshot = view(
+                &engine,
+                ReadOptions {
+                    generation,
+                    ..ReadOptions::default()
+                },
+            )?;
+            for column in snapshot.schema().columns() {
                 write_column(output, column)?;
             }
         }
@@ -290,6 +298,18 @@ fn execute(path: &Path, command: Command, output: &mut impl Write) -> Result<()>
                 "generation={} removed={} live_bytes={}",
                 report.generation, report.removed, report.live_bytes_written
             )?;
+        }
+        Command::ExtendEnum { column, labels } => {
+            let report = engine.extend_enum(&column, labels)?;
+            write!(
+                output,
+                "generation={} column={} added=",
+                report.generation, report.column
+            )?;
+            write_labels(output, &report.added)?;
+            write!(output, " labels=")?;
+            write_labels(output, &report.labels)?;
+            writeln!(output)?;
         }
         Command::Rewrite { segment, options } => {
             let hook = stop_at(options);
@@ -345,6 +365,16 @@ fn write_ids(output: &mut impl Write, ids: &[u64]) -> io::Result<()> {
     write!(output, "ids=")?;
     write_list(output, ids)?;
     writeln!(output)
+}
+
+fn write_labels(output: &mut impl Write, labels: &[String]) -> io::Result<()> {
+    if let Some((first, rest)) = labels.split_first() {
+        write!(output, "{first:?}")?;
+        for label in rest {
+            write!(output, ",{label:?}")?;
+        }
+    }
+    Ok(())
 }
 
 fn write_metrics(output: &mut impl Write, metrics: QueryMetrics) -> io::Result<()> {
