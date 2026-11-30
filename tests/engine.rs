@@ -331,3 +331,163 @@ fn building_index_on_existing_rows_uses_current_live_mask() {
     );
     assert_eq!(snapshot.query(&expr, Mode::Scan).unwrap().ids, vec![3, 6]);
 }
+
+fn two_segment_store(path: &Path) -> Engine {
+    let db = Engine::create(path, schema()).unwrap();
+    db.append(rows(), Some("score"), Fault::None).unwrap();
+    db.append(
+        vec![
+            vec![8.into(), "east".into()],
+            vec![1.into(), "west".into()],
+            vec![4.into(), Value::Null],
+        ],
+        None,
+        Fault::None,
+    )
+    .unwrap();
+    db
+}
+
+#[test]
+fn delete_spans_segments_in_one_atomic_generation() {
+    let tmp = Temp::new();
+    let db = two_segment_store(&tmp.db());
+    let old = db.snapshot().unwrap();
+    assert_eq!(old.generation(), 2);
+
+    // Rows 1, 4 and 6 live in segment 1; rows 7 and 9 live in segment 2.
+    // Row 4 repeats, row 9 is already dead in a later call, both must count once or zero.
+    let report = db.delete(&[1, 4, 4, 6, 7, 9], Fault::None).unwrap();
+    assert_eq!(report.removed, 5);
+    assert_eq!(report.generation, 3);
+    let view = db.snapshot().unwrap();
+    assert_eq!(view.generation(), 3);
+    for row in [1, 4, 6, 7, 9] {
+        assert!(view.row(row).unwrap().is_none(), "row {row} is dead");
+    }
+    for row in [2, 3, 5, 8] {
+        assert!(view.row(row).unwrap().is_some(), "row {row} stays live");
+    }
+    let layout = view.layout().unwrap();
+    assert_eq!(layout.len(), 2);
+    for entry in &layout {
+        assert_eq!(entry.live_generation, 3);
+    }
+    assert_eq!(layout[0].live.cardinality, 3);
+    assert_eq!(layout[1].live.cardinality, 1);
+
+    // The old pinned snapshot still serves the complete original set.
+    assert_eq!(
+        old.query(&Expr::parse("score >= 0").unwrap(), Mode::Scan)
+            .unwrap()
+            .ids,
+        vec![1, 3, 4, 5, 7, 8, 9]
+    );
+    assert!(old.row(1).unwrap().is_some());
+    assert!(old.row(9).unwrap().is_some());
+
+    // Deleting an already-dead row alongside another dead row is a no-op:
+    // no generation advances and no live file is written.
+    let again = db.delete(&[1, 9], Fault::None).unwrap();
+    assert_eq!(again.removed, 0);
+    assert_eq!(again.generation, 3);
+    assert_eq!(again.live_bytes_written, 0);
+}
+
+#[test]
+fn unknown_row_rejects_the_whole_batch_without_touching_generations() {
+    let tmp = Temp::new();
+    let db = two_segment_store(&tmp.db());
+    let before = db.snapshot().unwrap();
+    assert_eq!(before.generation(), 2);
+
+    // Row 1000 does not exist; rows 1 and 7 would otherwise delete one per segment.
+    let failure = db.delete(&[1, 7, 1000], Fault::None);
+    assert!(matches!(failure, Err(Error::Invalid(_))));
+    let after = db.snapshot().unwrap();
+    assert_eq!(after.generation(), 2);
+    for row in [1, 7, 1000] {
+        if row != 1000 {
+            assert!(after.row(row).unwrap().is_some());
+        }
+    }
+    assert_eq!(db.retained_generations().unwrap(), vec![0, 1, 2]);
+
+    // A retry without the unknown row succeeds in a single generation.
+    let report = db.delete(&[1, 7], Fault::None).unwrap();
+    assert_eq!(report.removed, 2);
+    assert_eq!(report.generation, 3);
+    let view = db.snapshot().unwrap();
+    assert!(view.row(1).unwrap().is_none());
+    assert!(view.row(7).unwrap().is_none());
+    assert!(view.row(2).unwrap().is_some());
+    assert!(view.row(8).unwrap().is_some());
+}
+
+#[test]
+fn batch_with_a_segment_that_removes_nothing_still_publishes_the_rest() {
+    let tmp = Temp::new();
+    let db = two_segment_store(&tmp.db());
+    // Row 1 dies in segment 1; rows 7 and 9 are both already dead in segment 2,
+    // so that segment contributes zero removals and keeps its old live revision.
+    db.delete(&[7, 9], Fault::None).unwrap();
+    let report = db.delete(&[1, 7, 9], Fault::None).unwrap();
+    assert_eq!(report.removed, 1);
+    let view = db.snapshot().unwrap();
+    let layout = view.layout().unwrap();
+    assert_eq!(layout[0].live_generation, report.generation);
+    assert_eq!(layout[0].live.cardinality, 5);
+    assert_eq!(layout[1].live_generation, 3);
+    assert_eq!(layout[1].live.cardinality, 1);
+    assert!(view.row(1).unwrap().is_none());
+    assert!(view.row(8).unwrap().is_some());
+    assert!(view.verify().is_ok());
+}
+
+#[test]
+fn interrupted_multi_segment_delete_keeps_the_old_set_until_one_switch() {
+    let tmp = Temp::new();
+    let path = tmp.db();
+    let db = two_segment_store(&path);
+
+    let failure = db.delete(&[1, 4, 7, 9], Fault::Interrupt(Checkpoint::BeforePublish));
+    assert!(matches!(
+        failure,
+        Err(Error::Interrupted(Checkpoint::BeforePublish))
+    ));
+    assert_eq!(db.snapshot().unwrap().generation(), 2);
+    for row in [1, 4, 7, 9] {
+        assert!(db.snapshot().unwrap().row(row).unwrap().is_some());
+    }
+    drop(db);
+
+    // Reopening shows the complete old set; staged artifacts were never published.
+    let db = Engine::open(&path).unwrap();
+    let reopened = db.snapshot().unwrap();
+    assert_eq!(reopened.generation(), 2);
+    for row in [1, 4, 7, 9] {
+        assert!(reopened.row(row).unwrap().is_some(), "row {row} survived");
+    }
+
+    // The retry writes generation 4 (3 was spent on the abandoned attempt) and
+    // switches both segments to the new live masks in one publication.
+    let report = db.delete(&[1, 4, 7, 9], Fault::None).unwrap();
+    assert_eq!(report.removed, 4);
+    assert_eq!(report.generation, 4);
+    let view = db.snapshot().unwrap();
+    for row in [1, 4, 7, 9] {
+        assert!(view.row(row).unwrap().is_none());
+    }
+    for row in [2, 3, 5, 6, 8] {
+        assert!(view.row(row).unwrap().is_some());
+    }
+    assert!(matches!(
+        db.snapshot_at(3),
+        Err(Error::MissingGeneration(3))
+    ));
+    let old = db.snapshot_at(2).unwrap();
+    for row in [1, 4, 7, 9] {
+        assert!(old.row(row).unwrap().is_some());
+    }
+    assert!(view.verify().unwrap().live_rows == 5);
+}

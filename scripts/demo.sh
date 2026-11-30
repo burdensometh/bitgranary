@@ -20,12 +20,13 @@ if [[ ! -x "$bin" ]]; then
 fi
 step init 'score:int?' 'city:enum?=east,west'
 step append fixtures/demo.tsv --index score
+step append fixtures/demo.tsv
 step verify
 step explain "$expr"
 step query "$expr"
 step query "$expr" --mode scan
 step cursor "$expr" 2
-step delete 2,4,4
+step delete 2,4,4,10,12
 step rewrite 1
 step query "$expr"
 step cursor "$expr" 2 --from v1:1:4

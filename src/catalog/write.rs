@@ -212,7 +212,9 @@ impl Engine {
         })
     }
 
-    /// Marks logical rows dead in one segment. A repeated delete is a no-op.
+    /// Marks logical rows dead across every referenced segment in one atomic
+    /// generation. Repeated live rows count once, dead rows count zero and any
+    /// row outside the live range rejects the whole batch before a byte is written.
     pub fn delete(&self, rows: &[RowId], fault: Fault<'_>) -> Result<DeleteReport> {
         let mut state = self.state()?;
         if rows.is_empty() {
@@ -222,15 +224,26 @@ impl Engine {
                 live_bytes_written: 0,
             });
         }
-        let files = state
-            .latest
-            .segment_for(rows[0])
-            .ok_or_else(|| Error::invalid(format!("unknown logical row {}", rows[0])))?
-            .clone();
-        let (offset, _) = state.latest.segment(files.id)?;
+        // Validate the whole batch first: an unknown row rejects every change,
+        // including changes to earlier segments in the same call.
+        let mut grouped: BTreeMap<u64, Vec<RowId>> = BTreeMap::new();
+        for row in rows {
+            let files = state
+                .latest
+                .segment_for(*row)
+                .ok_or_else(|| Error::invalid(format!("unknown logical row {row}")))?;
+            grouped.entry(files.id).or_default().push(*row);
+        }
         let root = self.storage.artifacts();
-        let (live, _) = LiveFile::read(root, &files)?;
-        let (live, removed) = maintenance::delete_rows(&files, live, rows)?;
+        let mut planned: BTreeMap<u64, (Bitmap, u64)> = BTreeMap::new();
+        let mut removed = 0u64;
+        for (segment, targets) in &grouped {
+            let (_, files) = state.latest.segment(*segment)?;
+            let (live, _) = LiveFile::read(root, files)?;
+            let (live, segment_removed) = maintenance::delete_rows(files, live, targets)?;
+            removed += segment_removed;
+            planned.insert(*segment, (live, segment_removed));
+        }
         if removed == 0 {
             return Ok(DeleteReport {
                 generation: state.latest.generation,
@@ -240,13 +253,24 @@ impl Engine {
         }
         let mut manifest = next_manifest(&mut state)?;
         let generation = manifest.generation;
-        let live_bytes_written = LiveFile::write(
-            &root.join(files.live_path_for(generation)),
-            files.id,
-            generation,
-            &live,
-        )?;
-        manifest.segments[offset].live = generation;
+        let mut live_bytes_written = 0;
+        for (segment, (live, segment_removed)) in &planned {
+            if *segment_removed == 0 {
+                continue;
+            }
+            let offset = manifest
+                .segments
+                .binary_search_by_key(segment, |files| files.id)
+                .expect("validated against the current manifest");
+            let written = LiveFile::write(
+                &root.join(manifest.segments[offset].live_path_for(generation)),
+                *segment,
+                generation,
+                live,
+            )?;
+            live_bytes_written += written;
+            manifest.segments[offset].live = generation;
+        }
         self.publish(&mut state, manifest, fault)?;
         Ok(DeleteReport {
             generation,
