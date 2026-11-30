@@ -331,3 +331,107 @@ fn building_index_on_existing_rows_uses_current_live_mask() {
     );
     assert_eq!(snapshot.query(&expr, Mode::Scan).unwrap().ids, vec![3, 6]);
 }
+
+#[test]
+fn not_in_with_null_uses_three_valued_logic_in_scan_and_index() {
+    let tmp = Temp::new();
+    let db = fixture(&tmp.db(), Some("score"));
+    let view = db.snapshot().unwrap();
+
+    // Rows: 1 (2), 2 (NULL), 3 (5), 4 (9), 5 (2), 6 (NULL).
+    // score NOT IN (2, NULL): hits stay FALSE; non-null misses are UNKNOWN
+    // because the list contains a NULL; NULL left values stay UNKNOWN.
+    let expr = Expr::parse("score NOT IN (2, NULL)").unwrap();
+    for mode in [Mode::Auto, Mode::Scan, Mode::RequireIndex] {
+        let result = view.query(&expr, mode).unwrap();
+        assert!(result.ids.is_empty(), "mode {mode:?}");
+        assert_eq!(
+            result.counts,
+            TruthCounts {
+                matched: 0,
+                rejected: 2,
+                unknown: 4,
+            },
+            "mode {mode:?}"
+        );
+    }
+
+    let groups = view.classify(&expr, Mode::Auto).unwrap();
+    assert_eq!(groups.matched, vec![]);
+    assert_eq!(groups.rejected, vec![1, 5]);
+    assert_eq!(groups.unknown, vec![2, 3, 4, 6]);
+    let scanned = view.classify(&expr, Mode::Scan).unwrap();
+    assert_eq!((groups.matched, groups.rejected, groups.unknown), (
+        scanned.matched, scanned.rejected, scanned.unknown
+    ));
+
+    // Without a list NULL every non-null miss is rejected outright.
+    let expr = Expr::parse("score NOT IN (2, 2, 9)").unwrap();
+    let groups = view.classify(&expr, Mode::Auto).unwrap();
+    assert_eq!(groups.matched, vec![3]);
+    assert_eq!(groups.rejected, vec![1, 4, 5]);
+    assert_eq!(groups.unknown, vec![2, 6]);
+
+    // IN with duplicates and a NULL: hits stay TRUE, misses become UNKNOWN.
+    let expr = Expr::parse("score IN (2, 2, NULL)").unwrap();
+    let groups = view.classify(&expr, Mode::RequireIndex).unwrap();
+    assert_eq!(groups.matched, vec![1, 5]);
+    assert_eq!(groups.rejected, vec![]);
+    assert_eq!(groups.unknown, vec![2, 3, 4, 6]);
+}
+
+#[test]
+fn in_lists_compose_with_not_and_or_and_match_across_text_index() {
+    let tmp = Temp::new();
+    let db = fixture(&tmp.db(), Some("city"));
+    let view = db.snapshot().unwrap();
+
+    // city: 1 east, 2 east, 3 NULL, 4 west, 5 west, 6 NULL.
+    let expr = Expr::parse("NOT (city IN ('west', NULL)) OR score NOT IN (5, 9)").unwrap();
+    for mode in [Mode::Auto, Mode::Scan] {
+        let groups = view.classify(&expr, mode).unwrap();
+        // NOT(city IN ('west',NULL)): rows 4,5 FALSE; 1,2,3,6 UNKNOWN.
+        // score NOT IN (5,9): rows 1,5 TRUE; 3,4 FALSE; 2,6 UNKNOWN.
+        assert_eq!(groups.matched, vec![1, 5], "mode {mode:?}");
+        assert_eq!(groups.rejected, vec![4], "mode {mode:?}");
+        assert_eq!(groups.unknown, vec![2, 3, 6], "mode {mode:?}");
+    }
+
+    let expr = Expr::parse("city NOT IN ('east', 'east')").unwrap();
+    let indexed = view.query(&expr, Mode::RequireIndex).unwrap();
+    let scanned = view.query(&expr, Mode::Scan).unwrap();
+    assert_eq!(indexed.ids, vec![4, 5]);
+    assert_eq!(indexed.counts, scanned.counts);
+    assert_eq!(
+        indexed.counts,
+        TruthCounts {
+            matched: 2,
+            rejected: 2,
+            unknown: 2,
+        }
+    );
+
+    // The three groups always partition the live rows and exclude dead rows.
+    db.delete(&[2, 4, 4], Fault::None).unwrap();
+    let view = db.snapshot().unwrap();
+    let expr = Expr::parse("score NOT IN (2, NULL)").unwrap();
+    let groups = view.classify(&expr, Mode::Auto).unwrap();
+    let mut all = groups
+        .matched
+        .iter()
+        .chain(groups.rejected.iter())
+        .chain(groups.unknown.iter())
+        .copied()
+        .collect::<Vec<_>>();
+    all.sort_unstable();
+    assert_eq!(all, vec![1, 3, 5, 6]);
+    assert!(!all.contains(&2) && !all.contains(&4));
+    assert_eq!(groups.matched, vec![]);
+    assert_eq!(groups.rejected, vec![1, 5]);
+    assert_eq!(groups.unknown, vec![3, 6]);
+    let scanned = view.classify(&expr, Mode::Scan).unwrap();
+    assert_eq!(
+        (groups.matched, groups.rejected, groups.unknown),
+        (scanned.matched, scanned.rejected, scanned.unknown)
+    );
+}

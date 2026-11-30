@@ -11,6 +11,7 @@ enum Token {
     Text(String),
     Operator(Comparison),
     Between,
+    In,
     And,
     Or,
     Not,
@@ -18,6 +19,7 @@ enum Token {
     Null,
     Open,
     Close,
+    Comma,
     End,
 }
 
@@ -66,6 +68,7 @@ fn tokenize(input: &str) -> Result<Vec<(usize, Token)>> {
         let (length, token) = match first {
             b'(' => (1, Token::Open),
             b')' => (1, Token::Close),
+            b',' => (1, Token::Comma),
             b'\'' => quoted(remaining).map_err(|err| location(offset, err))?,
             b'=' => (1, Token::Operator(Comparison::Eq)),
             b'<' if remaining.starts_with("<=") => (2, Token::Operator(Comparison::Le)),
@@ -122,6 +125,7 @@ fn identifier(input: &str) -> (usize, Token) {
         "NOT" => Token::Not,
         "IS" => Token::Is,
         "BETWEEN" => Token::Between,
+        "IN" => Token::In,
         "NULL" => Token::Null,
         _ => Token::Name(word.to_owned()),
     };
@@ -217,6 +221,35 @@ impl Parser {
                 value: upper,
             };
             return Ok(minimum.and(maximum));
+        }
+        let negate = self.eat(Token::Not);
+        if self.eat(Token::In) {
+            let (open_pos, open) = self.take();
+            if open != Token::Open {
+                return Err(location(open_pos, "expected parenthesized IN list"));
+            }
+            let mut values = Vec::new();
+            loop {
+                values.push(self.literal()?);
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+            if values.is_empty() {
+                return Err(location(offset, "IN list must contain at least one literal"));
+            }
+            let (close_pos, close) = self.take();
+            if close != Token::Close {
+                return Err(location(close_pos, "expected closing parenthesis after IN list"));
+            }
+            return Ok(Expr::InList {
+                column,
+                values,
+                negate,
+            });
+        }
+        if negate {
+            return Err(location(offset, "expected IN after NOT"));
         }
         let (_, Token::Operator(op)) = self.take() else {
             return Err(location(offset, "expected a comparison operator"));

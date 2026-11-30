@@ -97,6 +97,11 @@ pub enum Expr {
         upper: Option<Bound>,
     },
     IsNull(String),
+    InList {
+        column: String,
+        values: Vec<Value>,
+        negate: bool,
+    },
     Not(Box<Expr>),
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
@@ -113,6 +118,38 @@ impl Expr {
             op: Comparison::Eq,
             value: value.into(),
         }
+    }
+
+    /// SQL `column IN (values, ...)` over a non-empty literal list.
+    pub fn in_list(
+        column: impl Into<String>,
+        values: impl IntoIterator<Item = impl Into<Value>>,
+    ) -> Result<Self> {
+        Self::make_in_list(column, values, false)
+    }
+
+    /// SQL `column NOT IN (values, ...)` over a non-empty literal list.
+    pub fn not_in_list(
+        column: impl Into<String>,
+        values: impl IntoIterator<Item = impl Into<Value>>,
+    ) -> Result<Self> {
+        Self::make_in_list(column, values, true)
+    }
+
+    fn make_in_list(
+        column: impl Into<String>,
+        values: impl IntoIterator<Item = impl Into<Value>>,
+        negate: bool,
+    ) -> Result<Self> {
+        let values: Vec<Value> = values.into_iter().map(Into::into).collect();
+        if values.is_empty() {
+            return Err(Error::invalid("IN list must contain at least one literal"));
+        }
+        Ok(Self::InList {
+            column: column.into(),
+            values,
+            negate,
+        })
     }
 
     pub fn and(self, other: Self) -> Self {
@@ -144,6 +181,10 @@ pub(super) enum Test<'a> {
         upper: Option<&'a Bound>,
     },
     IsNull,
+    InList {
+        values: &'a [Value],
+        negate: bool,
+    },
 }
 
 impl Test<'_> {
@@ -175,6 +216,35 @@ impl Test<'_> {
                     })
                 }),
             ),
+            Self::InList { values, negate } => {
+                let mut contains_null = false;
+                let mut matched = false;
+                for literal in values {
+                    match literal {
+                        Value::Null => contains_null = true,
+                        literal => {
+                            if compare(cell, literal) == Some(std::cmp::Ordering::Equal) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                // SQL: a hit is always decisive; a miss against a list that
+                // contains NULL is UNKNOWN rather than FALSE.
+                let result = if matched {
+                    Truth::True
+                } else if contains_null {
+                    Truth::Unknown
+                } else {
+                    Truth::False
+                };
+                if negate {
+                    result.negate()
+                } else {
+                    result
+                }
+            }
         }
     }
 
@@ -189,6 +259,17 @@ impl Test<'_> {
                 }
                 for bound in lower.into_iter().chain(upper) {
                     literal_for_kind(&bound.value, kind)?;
+                }
+                Ok(())
+            }
+            Self::InList { values, .. } => {
+                if values.is_empty() {
+                    return Err(Error::invalid("IN list must contain at least one literal"));
+                }
+                for literal in values {
+                    if !matches!(literal, Value::Null) {
+                        literal_for_kind(literal, kind)?;
+                    }
                 }
                 Ok(())
             }
@@ -298,6 +379,17 @@ fn prepare<'a>(
             },
         ),
         Expr::IsNull(column) => (column, Test::IsNull),
+        Expr::InList {
+            column,
+            values,
+            negate,
+        } => (
+            column,
+            Test::InList {
+                values: values.as_slice(),
+                negate: *negate,
+            },
+        ),
         Expr::Not(node) => {
             return Ok(Prepared::Not(Box::new(prepare(
                 node,

@@ -327,6 +327,40 @@ impl BitmapEvaluation<'_> {
             let no = self.live.difference(&nulls)?.difference(&yes)?;
             return Ok(TruthBits { yes, no });
         }
+        if let Test::InList { values, negate } = test {
+            let present = self.live.difference(&nulls)?;
+            let mut yes = Bitmap::empty(self.live.limit());
+            let mut contains_null = false;
+            for literal in values {
+                match literal {
+                    crate::Value::Null => contains_null = true,
+                    crate::Value::Integer(value) => {
+                        if let Some(posting) =
+                            self.index.entries.get(&Key::Integer(*value))
+                        {
+                            yes = yes.union(posting)?;
+                        }
+                    }
+                    crate::Value::Text(value) => {
+                        if let Some(key) = self.text_key(value) {
+                            if let Some(posting) = self.index.entries.get(&key) {
+                                yes = yes.union(posting)?;
+                            }
+                        }
+                    }
+                }
+            }
+            let yes = yes.intersection(self.live)?;
+            // A list NULL leaves every non-null miss UNKNOWN, so only a list
+            // without NULL can put non-null misses into the rejected group.
+            let no = if contains_null {
+                Bitmap::empty(self.live.limit())
+            } else {
+                present.difference(&yes)?
+            };
+            let bits = TruthBits { yes, no };
+            return Ok(if negate { bits.negate() } else { bits });
+        }
 
         let mut yes = Bitmap::empty(self.live.limit());
         let dictionary = self.columns[self.index_column].dictionary();

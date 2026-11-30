@@ -88,7 +88,7 @@ impl Column {
         {
             return Err(Error::invalid(format!("invalid column name {name:?}")));
         }
-        if ["AND", "OR", "NOT", "NULL", "IS", "BETWEEN"]
+        if ["AND", "OR", "NOT", "NULL", "IS", "BETWEEN", "IN"]
             .iter()
             .any(|kw| name.eq_ignore_ascii_case(kw))
         {
