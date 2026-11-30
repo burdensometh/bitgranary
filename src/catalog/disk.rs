@@ -1,9 +1,10 @@
 use super::Manifest;
+use crate::cursor::Retention;
 use crate::wire::{Encoder, frame, read, sync_directory, unframe, write_new};
 use crate::{Error, Generation, Result};
 use std::collections::BTreeSet;
 use std::fs::{self, File, TryLockError};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const CURRENT: &str = "CURRENT";
@@ -15,6 +16,7 @@ pub(super) struct Storage {
     root: PathBuf,
     artifacts: PathBuf,
     manifests: PathBuf,
+    retentions: PathBuf,
     _lock: File,
 }
 
@@ -39,6 +41,7 @@ impl Storage {
         Ok(Self {
             artifacts: root.join("objects"),
             manifests: root.join("generations"),
+            retentions: root.join("retentions"),
             root,
             _lock: lock,
         })
@@ -50,6 +53,7 @@ impl Storage {
         if storage.root.join(CURRENT).try_exists()?
             || storage.artifacts.try_exists()?
             || storage.manifests.try_exists()?
+            || storage.retentions.try_exists()?
         {
             return Err(Error::invalid(
                 "database location already contains database files",
@@ -57,6 +61,7 @@ impl Storage {
         }
         fs::create_dir(&storage.artifacts)?;
         fs::create_dir(&storage.manifests)?;
+        fs::create_dir(&storage.retentions)?;
         sync_directory(&storage.root)?;
         if let Some(parent) = storage.root.parent() {
             sync_directory(parent)?;
@@ -68,6 +73,11 @@ impl Storage {
         let storage = Self::at_root(root)?;
         if !storage.artifacts.is_dir() || !storage.manifests.is_dir() {
             return Err(Error::corrupt("missing database directories"));
+        }
+        if !storage.retentions.try_exists()? {
+            // Databases written before durable retentions gain the directory on open.
+            fs::create_dir(&storage.retentions)?;
+            storage.sync_root()?;
         }
         Ok(storage)
     }
@@ -148,6 +158,47 @@ impl Storage {
         Ok(())
     }
 
+    pub fn write_retention(&self, retention: &Retention) -> Result<()> {
+        let bytes = retention.encode()?;
+        let name = retention_name(retention.id());
+        write_new(&self.retentions.join(name), &bytes)?;
+        sync_directory(&self.retentions)?;
+        Ok(())
+    }
+
+    pub fn remove_retention(&self, id: u64) -> Result<()> {
+        match fs::remove_file(self.retentions.join(retention_name(id))) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        sync_directory(&self.retentions)?;
+        Ok(())
+    }
+
+    pub fn retention_inventory(&self) -> Result<Vec<Retention>> {
+        let mut retentions = Vec::new();
+        for entry in fs::read_dir(&self.retentions)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(retention_id) else {
+                continue;
+            };
+            let retention = Retention::decode(&read(&entry.path())?)?;
+            if retention.id() != id {
+                return Err(Error::corrupt(
+                    "retention id differs from its file reference",
+                ));
+            }
+            retentions.push(retention);
+        }
+        retentions.sort_unstable_by_key(|retention| retention.id());
+        Ok(retentions)
+    }
+
     pub fn object_inventory(&self) -> Result<Vec<StoredFile>> {
         inventory(&self.artifacts, object_generation)
     }
@@ -178,6 +229,15 @@ fn manifest_name(generation: Generation) -> String {
 fn manifest_generation(name: &str) -> Option<Generation> {
     let number = name.strip_prefix("manifest-")?.strip_suffix(".v1")?;
     parse_number(number, 20)
+}
+
+fn retention_name(id: u64) -> String {
+    format!("retention-{id:020}.v1")
+}
+
+fn retention_id(name: &str) -> Option<u64> {
+    let number = name.strip_prefix("retention-")?.strip_suffix(".v1")?;
+    parse_number(number, 20).filter(|id| *id != 0)
 }
 
 fn object_generation(name: &str) -> Option<Generation> {

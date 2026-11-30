@@ -44,6 +44,9 @@ pub(super) enum Command {
     },
     Schema,
     Generations,
+    Retain(ResumeToken),
+    Release(u64),
+    Retentions,
     BuildIndex {
         segment: u64,
         column: String,
@@ -173,13 +176,23 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<Command> {
                 generation: options.generation,
             }
         }
-        "schema" | "generations" => {
+        "schema" | "generations" | "retentions" => {
             input.finish()?;
-            if name == "schema" {
-                Command::Schema
-            } else {
-                Command::Generations
+            match name.as_str() {
+                "schema" => Command::Schema,
+                "generations" => Command::Generations,
+                _ => Command::Retentions,
             }
+        }
+        "retain" => {
+            let token = input.text("resume token")?.parse()?;
+            input.finish()?;
+            Command::Retain(token)
+        }
+        "release" => {
+            let id = input.value("retention ID")?;
+            input.finish()?;
+            Command::Release(id)
         }
         "build-index" => {
             let segment = input.value("segment ID")?;

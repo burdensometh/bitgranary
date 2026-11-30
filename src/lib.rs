@@ -14,7 +14,7 @@ use std::fmt;
 use std::io;
 
 pub use catalog::{Engine, Fault, Snapshot};
-pub use cursor::{Cursor, CursorPage, ResumeToken};
+pub use cursor::{Cursor, CursorPage, ResumeToken, Retention};
 pub use predicate::{Bound, Comparison, Expr, Mode, QueryResult, Truth};
 pub use segments::{Column, Kind, Schema, Value};
 

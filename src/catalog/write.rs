@@ -1,5 +1,6 @@
 use super::{Engine, Manifest, State};
 use crate::bitmap::{Bitmap, ColumnIndex};
+use crate::cursor::Retention;
 use crate::maintenance::{
     self, DeleteReport, FileRole, ReclaimableFile, RewriteReport, SweepPlan, SweepReport,
 };
@@ -7,7 +8,7 @@ use crate::segments::{
     ColumnPage, IndexFile, IndexFileRef, LiveFile, MAX_SEGMENTS, SegmentFiles, read_rows,
     read_segment, write_segment,
 };
-use crate::{Error, Generation, Result, RowId, Value};
+use crate::{Error, Generation, Result, ResumeToken, RowId, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::BufRead;
@@ -290,7 +291,46 @@ impl Engine {
         Ok(())
     }
 
-    /// Retains at least the current generation and all in-process snapshots, then deletes unreachable files.
+    /// Durably retains the generation named by an exported cursor position.
+    ///
+    /// The retention is recorded on disk before this call returns, so the generation
+    /// stays resumable across process restarts and sweeps until [`Engine::release`].
+    /// Each cursor retains independently: several retentions may name one generation.
+    pub fn retain(&self, token: ResumeToken) -> Result<Retention> {
+        let mut state = self.state()?;
+        let manifest = self.resolve_manifest(&state, token.generation())?;
+        if token.after() >= manifest.next_row {
+            return Err(Error::invalid(
+                "cursor position is outside the visible logical row range",
+            ));
+        }
+        let id = match state.retentions.keys().next_back() {
+            Some(highest) => highest
+                .checked_add(1)
+                .ok_or_else(|| Error::invalid("retention space exhausted"))?,
+            None => 1,
+        };
+        let retention = Retention::new(id, token.generation(), token.after());
+        self.storage.write_retention(&retention)?;
+        state.retentions.insert(id, retention);
+        Ok(retention)
+    }
+
+    /// Releases one durable retention. Releasing twice or an unknown id is a no-op
+    /// and never disturbs the remaining retentions. Returns whether a live
+    /// retention was released.
+    pub fn release(&self, retention: u64) -> Result<bool> {
+        let mut state = self.state()?;
+        if !state.retentions.contains_key(&retention) {
+            return Ok(false);
+        }
+        self.storage.remove_retention(retention)?;
+        state.retentions.remove(&retention);
+        Ok(true)
+    }
+
+    /// Retains at least the current generation, in-process snapshots and durable
+    /// retentions, then deletes unreachable files.
     pub fn sweep(&self, keep_recent: usize, fault: Fault<'_>) -> Result<SweepReport> {
         let mut state = self.state()?;
         let plan = plan_sweep(&state, keep_recent, &self.storage)?;
@@ -362,6 +402,13 @@ fn retained_manifests(
     for (generation, lease) in &state.leases {
         if let Some(manifest) = lease.upgrade() {
             retained.insert(*generation, manifest);
+        }
+    }
+    for retention in state.retentions.values() {
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            retained.entry(retention.generation())
+        {
+            entry.insert(Arc::new(storage.load_manifest(retention.generation())?));
         }
     }
     for generation in state.head.retained.iter().rev().take(keep_recent.max(1)) {

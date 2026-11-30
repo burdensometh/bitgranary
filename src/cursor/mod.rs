@@ -1,10 +1,12 @@
 //! Stable pages and resumable logical row positions for retained snapshots.
 use crate::predicate::{QueryMetrics, execute, materialize};
+use crate::wire::{Encoder, frame, unframe};
 use crate::{Engine, Error, Expr, Generation, Mode, Result, RowId, Snapshot};
 use std::fmt;
 use std::str::FromStr;
 
 const MAX_PAGE_SIZE: usize = 65_536;
+const RETENTION: [u8; 4] = *b"BGRT";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResumeToken {
@@ -59,6 +61,70 @@ fn parse_number(field: Option<&str>) -> Result<u64> {
     field
         .parse()
         .map_err(|_| Error::invalid("cursor token number overflows"))
+}
+
+/// A durable, explicitly released retention that keeps a cursor's generation resumable.
+///
+/// Unlike an in-process snapshot lease, a retention is recorded on disk and survives
+/// closing and reopening the database. Sweep preserves the retained generation while at
+/// least one retention names it, so several offline cursors can protect the same
+/// generation independently. Releasing one retention never disturbs the others, and
+/// releasing an already-released retention is a harmless no-op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retention {
+    id: u64,
+    generation: Generation,
+    after: RowId,
+}
+
+impl Retention {
+    pub(crate) fn new(id: u64, generation: Generation, after: RowId) -> Self {
+        Self {
+            id,
+            generation,
+            after,
+        }
+    }
+
+    /// The stable identifier used to release this retention.
+    pub fn id(self) -> u64 {
+        self.id
+    }
+
+    /// The generation kept resumable by this retention.
+    pub fn generation(self) -> Generation {
+        self.generation
+    }
+
+    /// The logical row position the originating cursor had reached.
+    pub fn after(self) -> RowId {
+        self.after
+    }
+
+    /// The resume token this retention was created from.
+    pub fn token(self) -> ResumeToken {
+        ResumeToken::new(self.generation, self.after)
+    }
+
+    pub(crate) fn encode(self) -> Result<Vec<u8>> {
+        let mut output = Encoder::default();
+        output.u64(self.id);
+        output.u64(self.generation);
+        output.u64(self.after);
+        frame(RETENTION, output)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut input = unframe(bytes, RETENTION, "retention")?;
+        let id = input.u64()?;
+        if id == 0 {
+            return Err(input.error("retention id must be positive"));
+        }
+        let generation = input.u64()?;
+        let after = input.u64()?;
+        input.finish()?;
+        Ok(Self::new(id, generation, after))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

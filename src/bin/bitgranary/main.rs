@@ -30,6 +30,9 @@ Commands:
   dictionary <seg> <col>    Inspect v1 local text codes and row counts
   schema                    Inspect declared columns and enum labels
   generations               Print retained generation numbers
+  retain <v1 token>         Durably retain the token's generation for later resume
+  release <id>              Release one durable retention; repeating is harmless
+  retentions                List durable cursor retentions
   build-index <seg> <col>   Build or replace one segment's index
   delete <id,id,...>        Mark rows in one segment dead
   rewrite <seg>             Recompress the segment's index
@@ -271,6 +274,19 @@ fn execute(path: &Path, command: Command, output: &mut impl Write) -> Result<()>
             write_list(output, &generations)?;
             writeln!(output)?;
         }
+        Command::Retain(token) => {
+            let retention = engine.retain(token)?;
+            write_retention(output, retention)?;
+        }
+        Command::Release(id) => {
+            let released = engine.release(id)?;
+            writeln!(output, "retention={id} released={released}")?;
+        }
+        Command::Retentions => {
+            for retention in engine.retentions()? {
+                write_retention(output, retention)?;
+            }
+        }
         Command::BuildIndex {
             segment,
             column,
@@ -345,6 +361,16 @@ fn write_ids(output: &mut impl Write, ids: &[u64]) -> io::Result<()> {
     write!(output, "ids=")?;
     write_list(output, ids)?;
     writeln!(output)
+}
+
+fn write_retention(output: &mut impl Write, retention: bitgranary::Retention) -> io::Result<()> {
+    writeln!(
+        output,
+        "retention={} generation={} after={}",
+        retention.id(),
+        retention.generation(),
+        retention.after()
+    )
 }
 
 fn write_metrics(output: &mut impl Write, metrics: QueryMetrics) -> io::Result<()> {

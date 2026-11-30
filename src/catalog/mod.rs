@@ -5,6 +5,7 @@ mod write;
 
 pub use write::{AppendReport, Checkpoint, Fault};
 
+use crate::cursor::Retention;
 use crate::predicate::{self, SegmentPlan, TruthResult};
 use crate::segments::{IndexFile, LiveFile, read_segment};
 use crate::{Error, Expr, Generation, Mode, QueryResult, Result, RowId, Schema, Value};
@@ -24,6 +25,7 @@ struct State {
     head: Head,
     latest: Arc<Manifest>,
     leases: BTreeMap<Generation, Weak<Manifest>>,
+    retentions: BTreeMap<u64, Retention>,
     next_generation: Generation,
 }
 
@@ -48,12 +50,18 @@ impl Engine {
 
     fn from_storage(storage: Storage, head: Head, latest: Manifest) -> Result<Self> {
         let next_generation = storage.next_after(head.visible)?;
+        let retentions = storage
+            .retention_inventory()?
+            .into_iter()
+            .map(|retention| (retention.id(), retention))
+            .collect();
         Ok(Self {
             storage: Arc::new(storage),
             state: Arc::new(Mutex::new(State {
                 head,
                 latest: Arc::new(latest),
                 leases: BTreeMap::new(),
+                retentions,
                 next_generation,
             })),
         })
@@ -73,16 +81,20 @@ impl Engine {
 
     pub fn snapshot_at(&self, generation: Generation) -> Result<Snapshot> {
         let mut state = self.state()?;
-        let manifest = if generation == state.latest.generation {
-            Arc::clone(&state.latest)
-        } else if !state.head.retained.contains(&generation) {
-            return Err(Error::MissingGeneration(generation));
-        } else if let Some(existing) = state.leases.get(&generation).and_then(Weak::upgrade) {
-            existing
-        } else {
-            Arc::new(self.storage.load_manifest(generation)?)
-        };
+        let manifest = self.resolve_manifest(&state, generation)?;
         Ok(self.lease(&mut state, manifest))
+    }
+
+    fn resolve_manifest(&self, state: &State, generation: Generation) -> Result<Arc<Manifest>> {
+        if generation == state.latest.generation {
+            Ok(Arc::clone(&state.latest))
+        } else if !state.head.retained.contains(&generation) {
+            Err(Error::MissingGeneration(generation))
+        } else if let Some(existing) = state.leases.get(&generation).and_then(Weak::upgrade) {
+            Ok(existing)
+        } else {
+            Ok(Arc::new(self.storage.load_manifest(generation)?))
+        }
     }
 
     fn lease(&self, state: &mut State, manifest: Arc<Manifest>) -> Snapshot {
@@ -97,6 +109,11 @@ impl Engine {
 
     pub fn retained_generations(&self) -> Result<Vec<Generation>> {
         Ok(self.state()?.head.retained.iter().copied().collect())
+    }
+
+    /// Lists the live durable cursor retentions in identifier order.
+    pub fn retentions(&self) -> Result<Vec<Retention>> {
+        Ok(self.state()?.retentions.values().copied().collect())
     }
 }
 

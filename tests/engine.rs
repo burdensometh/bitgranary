@@ -218,6 +218,96 @@ fn immutable_pinned_view_survives_delete_and_sweep() {
 }
 
 #[test]
+fn durable_retentions_keep_offline_cursors_resumable_until_last_release() {
+    let tmp = Temp::new();
+    let path = tmp.db();
+    let db = fixture(&path, Some("score"));
+    let expr = Expr::parse("score >= 2").unwrap();
+    let page = db
+        .snapshot()
+        .unwrap()
+        .page(&expr, Mode::Auto, 0, 2)
+        .unwrap();
+    assert_eq!(page.ids, vec![1, 3]);
+    let token = page.next.unwrap();
+    assert_eq!(token.to_string(), "v1:1:3");
+
+    // Two offline cursors retain the same generation at different positions.
+    let first = db.retain(token).unwrap();
+    let second = db.retain(ResumeToken::new(1, 1)).unwrap();
+    assert_ne!(first.id(), second.id());
+    assert_eq!(first.token(), token);
+    assert_eq!(first.generation(), 1);
+    assert_eq!(second.after(), 1);
+    assert_eq!(db.retentions().unwrap(), vec![first, second]);
+
+    // Retaining an unavailable generation or an out-of-range position fails
+    // without disturbing the live retentions.
+    assert!(matches!(
+        db.retain(ResumeToken::new(7, 0)),
+        Err(Error::MissingGeneration(7))
+    ));
+    assert!(db.retain(ResumeToken::new(1, 1000)).is_err());
+    assert_eq!(db.retentions().unwrap(), vec![first, second]);
+
+    // The retentions survive closing and reopening the database.
+    drop(db);
+    let db = Engine::open(&path).unwrap();
+    assert_eq!(db.retentions().unwrap(), vec![first, second]);
+
+    // Deletion, rewrite and a sweep leave the retained generation resumable.
+    db.delete(&[3, 5], Fault::None).unwrap();
+    db.rewrite(1, Fault::None).unwrap();
+    let swept = db.sweep(1, Fault::None).unwrap();
+    assert_eq!(swept.retained, vec![1, 3]);
+    assert_eq!(db.retained_generations().unwrap(), vec![1, 3]);
+    assert_eq!(db.preview_sweep(1).unwrap().retained, vec![1, 3]);
+
+    // Releasing one of the two retentions keeps the generation protected.
+    assert!(db.release(first.id()).unwrap());
+    assert_eq!(db.retentions().unwrap(), vec![second]);
+    assert_eq!(db.sweep(1, Fault::None).unwrap().retained, vec![1, 3]);
+
+    // The remaining offline cursor still reads old-generation rows from its
+    // original position, unaffected by the delete and the rewrite.
+    let mut cursor = db.resume(token, expr.clone(), Mode::Auto).unwrap();
+    assert_eq!(cursor.generation(), 1);
+    assert_eq!(cursor.position(), token);
+    let page = cursor.next_page(10).unwrap();
+    assert_eq!(page.generation, 1);
+    assert_eq!(page.ids, vec![4, 5]);
+    assert!(page.next.is_none());
+    let mut other = db.resume(second.token(), expr.clone(), Mode::Auto).unwrap();
+    assert_eq!(other.next_page(10).unwrap().ids, vec![3, 4, 5]);
+    assert_eq!(
+        db.snapshot().unwrap().query(&expr, Mode::Auto).unwrap().ids,
+        vec![1, 4]
+    );
+
+    // Releasing the last retention is not enough on its own; the next sweep
+    // reclaims the generation. Repeated releases are harmless no-ops.
+    assert!(db.release(second.id()).unwrap());
+    assert!(!db.release(second.id()).unwrap());
+    assert!(!db.release(first.id()).unwrap());
+    assert!(!db.release(99).unwrap());
+    assert!(db.retentions().unwrap().is_empty());
+    assert!(db.snapshot_at(1).is_ok());
+    drop(cursor);
+    drop(other);
+    let swept = db.sweep(1, Fault::None).unwrap();
+    assert_eq!(swept.retained, vec![3]);
+    assert!(swept.manifests_removed >= 1);
+    assert!(matches!(
+        db.snapshot_at(1),
+        Err(Error::MissingGeneration(1))
+    ));
+    assert!(matches!(
+        db.resume(token, expr, Mode::Auto),
+        Err(Error::MissingGeneration(1))
+    ));
+}
+
+#[test]
 fn resume_from_disk_uses_retained_generation_and_keeps_positions_isolated() {
     let tmp = Temp::new();
     let path = tmp.db();
