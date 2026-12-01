@@ -119,8 +119,10 @@ impl Manifest {
                 return Err(Error::corrupt("invalid segment identity ordering"));
             }
             previous_id = segment.id;
-            if segment.live < segment.created || segment.live > self.generation {
-                return Err(Error::corrupt("invalid segment live generation"));
+            // A migrated segment writes a new page artifact without touching
+            // its live bitmap, so the live revision can precede `created`.
+            if segment.live > self.generation || segment.created > self.generation {
+                return Err(Error::corrupt("invalid segment generation"));
             }
             if let Some(reference) = segment.index {
                 if reference.column >= self.schema.columns().len()

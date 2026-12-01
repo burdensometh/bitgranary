@@ -22,6 +22,17 @@ pub struct RewriteReport {
     pub layout: BitmapStats,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MigrateReport {
+    pub generation: Generation,
+    pub segment: u64,
+    pub previous_bytes: u64,
+    pub artifact_bytes: u64,
+    pub changed: bool,
+    pub index_rebuilt: bool,
+    pub layout: Option<BitmapStats>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SweepReport {
     pub generation: Generation,

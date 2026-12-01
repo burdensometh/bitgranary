@@ -1,9 +1,14 @@
 use crate::{Error, Result};
 use std::fs::File;
 use std::io::{Read, Write};
+use std::ops::RangeInclusive;
 use std::path::Path;
 
+/// Original encoding: text dictionaries are stored in first-appearance order.
 pub(crate) const VERSION: u16 = 1;
+/// Segment encoding whose text dictionaries are stored in ascending UTF-8 byte
+/// order. Only segment payloads may use this frame version.
+pub(crate) const SORTED_VERSION: u16 = 2;
 pub(crate) const MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
 pub(crate) const MAX_PAYLOAD_BYTES: usize = MAX_FILE_BYTES - 14;
 pub(crate) const MAX_TEXT_BYTES: usize = 16 * 1024;
@@ -162,13 +167,17 @@ fn crc32(bytes: &[u8]) -> u32 {
 }
 
 pub(crate) fn frame(magic: [u8; 4], payload: Encoder) -> Result<Vec<u8>> {
+    frame_version(VERSION, magic, payload)
+}
+
+pub(crate) fn frame_version(version: u16, magic: [u8; 4], payload: Encoder) -> Result<Vec<u8>> {
     let payload = payload.bytes();
     if payload.len() > MAX_PAYLOAD_BYTES {
         return Err(Error::invalid("payload exceeds v1 file limit"));
     }
     let mut record = Encoder::default();
     record.extend(&magic);
-    record.u16(VERSION);
+    record.u16(version);
     record.count(payload.len())?;
     record.u32(crc32(&payload));
     record.extend(&payload);
@@ -180,12 +189,23 @@ pub(crate) fn unframe<'a>(
     magic: [u8; 4],
     label: &'static str,
 ) -> Result<Decoder<'a>> {
+    unframe_version(bytes, magic, label, VERSION..=VERSION).map(|(_, input)| input)
+}
+
+/// Unframes a record whose version must lie in `versions`, returning the stored
+/// version alongside the payload decoder.
+pub(crate) fn unframe_version<'a>(
+    bytes: &'a [u8],
+    magic: [u8; 4],
+    label: &'static str,
+    versions: RangeInclusive<u16>,
+) -> Result<(u16, Decoder<'a>)> {
     let mut record = Decoder::new(bytes, label);
     if record.array::<4>()? != magic {
         return Err(record.error("wrong signature"));
     }
     let version = record.u16()?;
-    if version != VERSION {
+    if !versions.contains(&version) {
         return Err(Error::Unsupported(format!("{label} version {version}")));
     }
     let length = record.count(MAX_PAYLOAD_BYTES, 1)?;
@@ -197,7 +217,7 @@ pub(crate) fn unframe<'a>(
             "{label}: payload checksum mismatch"
         )));
     }
-    Ok(Decoder::new(payload, label))
+    Ok((version, Decoder::new(payload, label)))
 }
 
 pub(crate) fn read(path: &Path) -> Result<Vec<u8>> {

@@ -1,11 +1,12 @@
 use super::{Engine, Manifest, State};
 use crate::bitmap::{Bitmap, ColumnIndex};
 use crate::maintenance::{
-    self, DeleteReport, FileRole, ReclaimableFile, RewriteReport, SweepPlan, SweepReport,
+    self, DeleteReport, FileRole, MigrateReport, ReclaimableFile, RewriteReport, SweepPlan,
+    SweepReport,
 };
 use crate::segments::{
-    ColumnPage, IndexFile, IndexFileRef, LiveFile, MAX_SEGMENTS, SegmentFiles, read_rows,
-    read_segment, write_segment,
+    ColumnPage, IndexFile, IndexFileRef, LiveFile, MAX_SEGMENTS, SegmentFiles, TextOrder,
+    read_rows, read_segment, write_segment,
 };
 use crate::{Error, Generation, Result, RowId, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -272,6 +273,73 @@ impl Engine {
         manifest.segments[offset].index = Some(reference);
         self.publish(&mut state, manifest, fault)?;
         Ok(report)
+    }
+
+    /// Rewrites one segment so its text dictionaries are sorted by UTF-8 bytes.
+    /// Row IDs, live bits and NULLs are preserved. A text index on the segment
+    /// is rebuilt against the reordered codes in the same generation, so a
+    /// reader observes either the old page/index pair or the new pair.
+    pub fn migrate(&self, segment: u64, fault: Fault<'_>) -> Result<MigrateReport> {
+        let mut state = self.state()?;
+        let (offset, files) = state.latest.segment(segment)?;
+        let files = files.clone();
+        let root = self.storage.artifacts();
+        let (page, previous_bytes) = read_segment(root, &files, &state.latest.schema)?;
+        if page.order() == TextOrder::Sorted {
+            return Ok(MigrateReport {
+                generation: state.latest.generation,
+                segment,
+                previous_bytes,
+                artifact_bytes: 0,
+                changed: false,
+                index_rebuilt: false,
+                layout: None,
+            });
+        }
+        let (live, _) = LiveFile::read(root, &files)?;
+        let migrated = page.sorted()?;
+        // Repoint the segment at a fresh artifact generation while keeping the
+        // existing live bitmap; `created` names the new path and deliberately
+        // no longer equals the live generation.
+        let mut manifest = next_manifest(&mut state)?;
+        let generation = manifest.generation;
+        let mut migrated_files = files.clone();
+        migrated_files.created = generation;
+        let artifact_bytes = write_segment(&root.join(migrated_files.row_path()), &migrated)?;
+        let mut layout = None;
+        let index_rebuilt = match files.index {
+            Some(existing) => {
+                fault.reach(Checkpoint::BeforeIndex)?;
+                let data = &migrated.columns[existing.column];
+                let posting = ColumnIndex::build(data, &live)?;
+                let reference = IndexFileRef {
+                    column: existing.column,
+                    generation,
+                };
+                IndexFile::write(
+                    &root.join(migrated_files.index_path_for(reference)),
+                    migrated_files.id,
+                    reference,
+                    data,
+                    &posting,
+                )?;
+                migrated_files.index = Some(reference);
+                layout = Some(posting.stats());
+                true
+            }
+            None => false,
+        };
+        manifest.segments[offset] = migrated_files;
+        self.publish(&mut state, manifest, fault)?;
+        Ok(MigrateReport {
+            generation,
+            segment,
+            previous_bytes,
+            artifact_bytes,
+            changed: true,
+            index_rebuilt,
+            layout,
+        })
     }
 
     fn publish(&self, state: &mut State, manifest: Manifest, fault: Fault<'_>) -> Result<()> {

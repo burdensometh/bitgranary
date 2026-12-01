@@ -42,7 +42,13 @@ A writer synchronizes new immutable artifacts and a manifest before replacing `C
 
 Use `--generation <n>` on read commands to read a retained generation. A CLI cursor continuation has the form `v1:<generation>:<last-row>`. Use the same expression and pass the received token with `--from`. In-process cursors hold their snapshot open. A serialized token identifies a position in a retained generation. `sweep --keep <n>` preserves the latest generation, the requested recent history and active in-process leases.
 
-The public library entry points are `Engine::create`, `Engine::open`, `append`, `ingest`, `build_index`, `delete`, `rewrite` and `sweep`. Read via `snapshot` or `snapshot_at`, then use `query`, `classify`, `explain`, `row`, `cursor`, `verify` or layout inspection. `Engine::resume` reloads a retained cursor position.
+The public library entry points are `Engine::create`, `Engine::open`, `append`, `ingest`, `build_index`, `delete`, `rewrite`, `migrate` and `sweep`. Read via `snapshot` or `snapshot_at`, then use `query`, `classify`, `explain`, `row`, `cursor`, `verify` or layout inspection. `Engine::resume` reloads a retained cursor position.
+
+## Sorted text dictionaries
+
+`append` writes each text column's per-segment dictionary in first-appearance order (segment frame version 1). `migrate <seg>` re-encodes one segment with the same value set numbered by ascending UTF-8 bytes (frame version 2): a fixed set of values always receives the same codes, independent of the order rows arrived. Migration keeps logical row IDs, the live mask and NULLs untouched, so literal lookup, `scan` and `row` return exactly the same rows and every row keeps its original logical line. A text index on the migrated segment is rebuilt against the reordered codes in the same generation, so the old page/index pair and the new pair never mix. If the process stops after the new segment is written but before the index publishes, the previous pairing stays visible; rerunning `migrate` finishes the switch and `sweep` reclaims the abandoned artifacts. Segments you do not migrate, and every retained generation, keep reading first-appearance codes, so migration can run one segment at a time.
+
+`dictionary <seg> <col>` reports the segment's `order` (`first-appearance` or `sorted-utf8`) alongside its codes.
 
 ## Controlled interruption
 

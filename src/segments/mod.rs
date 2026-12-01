@@ -6,6 +6,7 @@ mod schema;
 mod text;
 
 pub use dictionary::{DictionaryEntry, DictionaryLayout};
+pub use page::TextOrder;
 pub use schema::{Column, Kind, Schema, Value};
 pub use text::read_rows;
 

@@ -27,6 +27,7 @@ step query "$expr" --mode scan
 step cursor "$expr" 2
 step delete 2,4,4
 step rewrite 1
+step migrate 1
 step query "$expr"
 step cursor "$expr" 2 --from v1:1:4
 step layout

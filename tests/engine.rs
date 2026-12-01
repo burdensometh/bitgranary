@@ -331,3 +331,251 @@ fn building_index_on_existing_rows_uses_current_live_mask() {
     );
     assert_eq!(snapshot.query(&expr, Mode::Scan).unwrap().ids, vec![3, 6]);
 }
+
+fn city_entries(view: &bitgranary::Snapshot, segment: u64) -> Vec<(u32, String)> {
+    view.dictionary(segment, "city")
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| (entry.code, entry.value))
+        .collect()
+}
+
+#[test]
+fn migrate_sorts_text_dictionary_and_keeps_rows_index_and_scan_aligned() {
+    let tmp = Temp::new();
+    let db = fixture(&tmp.db(), Some("city"));
+    let expr = Expr::parse("city = 'west' OR city = 'east' OR city IS NULL").unwrap();
+    let before = db.snapshot().unwrap();
+    let before_dict = city_entries(&before, 1);
+    // First-appearance order: east then west, matching the v1 encoding.
+    assert_eq!(
+        before_dict,
+        vec![(0, "east".to_owned()), (1, "west".to_owned())]
+    );
+    let before_rows: Vec<_> = (1..=6).map(|row| before.row(row).unwrap()).collect();
+    let before_query = before.query(&expr, Mode::RequireIndex).unwrap();
+
+    let report = db.migrate(1, Fault::None).unwrap();
+    assert!(report.changed);
+    assert!(report.index_rebuilt);
+
+    let after = db.snapshot().unwrap();
+    let after_dict = city_entries(&after, 1);
+    // Sorted UTF-8 order: east still precedes west here, so exercise a set that
+    // differs from appearance order in the next test.
+    assert_eq!(
+        after_dict,
+        vec![(0, "east".to_owned()), (1, "west".to_owned())]
+    );
+    assert_eq!(
+        after.dictionary(1, "city").unwrap().order.to_string(),
+        "sorted-utf8"
+    );
+    assert_eq!(after.verify().unwrap().indexes, 1);
+
+    let after_rows: Vec<_> = (1..=6).map(|row| after.row(row).unwrap()).collect();
+    assert_eq!(before_rows, after_rows);
+    let after_index = after.query(&expr, Mode::RequireIndex).unwrap();
+    let after_scan = after.query(&expr, Mode::Scan).unwrap();
+    assert_eq!(before_query.ids, after_index.ids);
+    assert_eq!(after_index.ids, after_scan.ids);
+    assert_eq!(before_query.counts, after_index.counts);
+}
+
+#[test]
+fn migrated_codes_follow_utf8_order_despite_first_appearance() {
+    let tmp = Temp::new();
+    let db = Engine::create(tmp.db(), schema()).unwrap();
+    db.append(
+        vec![
+            vec![1.into(), "omega".into()],
+            vec![2.into(), "alpha".into()],
+            vec![3.into(), "mu".into()],
+            vec![Value::Null, Value::Null],
+        ],
+        Some("city"),
+        Fault::None,
+    )
+    .unwrap();
+    let before = db.snapshot().unwrap();
+    assert_eq!(
+        city_entries(&before, 1),
+        vec![
+            (0, "omega".to_owned()),
+            (1, "alpha".to_owned()),
+            (2, "mu".to_owned())
+        ]
+    );
+    let rows_before: Vec<_> = (1..=4).map(|row| before.row(row).unwrap()).collect();
+
+    db.migrate(1, Fault::None).unwrap();
+    let after = db.snapshot().unwrap();
+    assert_eq!(
+        city_entries(&after, 1),
+        vec![
+            (0, "alpha".to_owned()),
+            (1, "mu".to_owned()),
+            (2, "omega".to_owned())
+        ]
+    );
+    let rows_after: Vec<_> = (1..=4).map(|row| after.row(row).unwrap()).collect();
+    assert_eq!(rows_before, rows_after);
+    assert_eq!(rows_after[3], Some(vec![Value::Null, Value::Null]));
+
+    let expr = Expr::parse("city = 'omega' OR city = 'alpha' OR city IS NULL").unwrap();
+    let indexed = after.query(&expr, Mode::RequireIndex).unwrap();
+    let scan = after.query(&expr, Mode::Scan).unwrap();
+    assert_eq!(indexed.ids, vec![1, 2, 4]);
+    assert_eq!(indexed.ids, scan.ids);
+    assert_eq!(indexed.counts, scan.counts);
+}
+
+#[test]
+fn migration_is_per_segment_and_legacy_generation_still_reads_first_appearance() {
+    let tmp = Temp::new();
+    let db = fixture(&tmp.db(), Some("city"));
+    db.ingest(
+        Input::new(b"4\tzulu\n5\talpha\n"),
+        Some("city"),
+        Fault::None,
+    )
+    .unwrap();
+    let legacy = db.snapshot().unwrap();
+    let legacy_gen = legacy.generation();
+    assert_eq!(
+        legacy.dictionary(2, "city").unwrap().order.to_string(),
+        "first-appearance"
+    );
+
+    // Migrate only the first segment.
+    db.migrate(1, Fault::None).unwrap();
+    let current = db.snapshot().unwrap();
+    assert_eq!(
+        current.dictionary(1, "city").unwrap().order.to_string(),
+        "sorted-utf8"
+    );
+    assert_eq!(
+        current.dictionary(2, "city").unwrap().order.to_string(),
+        "first-appearance"
+    );
+    // Unmigrated segment keeps its original first-appearance codes.
+    assert_eq!(
+        city_entries(&current, 2),
+        vec![(0, "zulu".to_owned()), (1, "alpha".to_owned())]
+    );
+    // The retained legacy generation is still the original v1 view.
+    assert_eq!(
+        city_entries(&legacy, 2),
+        vec![(0, "zulu".to_owned()), (1, "alpha".to_owned())]
+    );
+    assert_eq!(
+        city_entries(&legacy, 1),
+        vec![(0, "east".to_owned()), (1, "west".to_owned())]
+    );
+    assert!(db.snapshot_at(legacy_gen).is_ok());
+}
+
+#[test]
+fn interrupted_migration_keeps_old_pair_then_retry_switches() {
+    let tmp = Temp::new();
+    let path = tmp.db();
+    let db = fixture(&path, Some("city"));
+    // The segment is written, but the index is interrupted before publication.
+    let failure = db.migrate(1, Fault::Interrupt(Checkpoint::BeforeIndex));
+    assert!(matches!(
+        failure,
+        Err(Error::Interrupted(Checkpoint::BeforeIndex))
+    ));
+    assert_eq!(db.snapshot().unwrap().generation(), 1);
+    assert_eq!(
+        db.snapshot()
+            .unwrap()
+            .dictionary(1, "city")
+            .unwrap()
+            .order
+            .to_string(),
+        "first-appearance"
+    );
+    drop(db);
+
+    // Reopen: the published generation still pairs the v1 page with its index.
+    let db = Engine::open(path).unwrap();
+    let view = db.snapshot().unwrap();
+    assert_eq!(view.verify().unwrap().indexes, 1);
+    assert_eq!(
+        view.query(&Expr::parse("city = 'west'").unwrap(), Mode::RequireIndex)
+            .unwrap()
+            .ids,
+        vec![4, 5]
+    );
+    assert_eq!(
+        view.dictionary(1, "city").unwrap().order.to_string(),
+        "first-appearance"
+    );
+
+    // Retry completes the migration and the pairing switches atomically.
+    let report = db.migrate(1, Fault::None).unwrap();
+    assert!(report.changed && report.index_rebuilt);
+    let view = db.snapshot().unwrap();
+    assert_eq!(
+        view.dictionary(1, "city").unwrap().order.to_string(),
+        "sorted-utf8"
+    );
+    assert_eq!(view.verify().unwrap().indexes, 1);
+    assert_eq!(
+        view.query(&Expr::parse("city = 'west'").unwrap(), Mode::RequireIndex)
+            .unwrap()
+            .ids,
+        vec![4, 5]
+    );
+}
+
+#[test]
+fn migrate_is_idempotent_and_survives_reopen() {
+    let tmp = Temp::new();
+    let path = tmp.db();
+    let db = fixture(&path, Some("city"));
+    let first = db.migrate(1, Fault::None).unwrap();
+    let second = db.migrate(1, Fault::None).unwrap();
+    assert!(!second.changed);
+    assert_eq!(second.generation, first.generation);
+    drop(db);
+    let db = Engine::open(path).unwrap();
+    let view = db.snapshot().unwrap();
+    assert_eq!(
+        view.dictionary(1, "city").unwrap().order.to_string(),
+        "sorted-utf8"
+    );
+    assert_eq!(view.verify().unwrap().indexes, 1);
+    assert_eq!(view.row(1).unwrap(), Some(vec![2.into(), "east".into()]));
+}
+
+#[test]
+fn migrated_codes_depend_only_on_the_value_set_not_arrival_order() {
+    let rows_a = vec![
+        vec![1.into(), "pear".into()],
+        vec![2.into(), "apple".into()],
+        vec![3.into(), "fig".into()],
+    ];
+    let rows_b = vec![
+        vec![1.into(), "fig".into()],
+        vec![2.into(), "pear".into()],
+        vec![3.into(), "apple".into()],
+    ];
+    let mut codes = Vec::new();
+    for rows in [rows_a, rows_b] {
+        let tmp = Temp::new();
+        let db = Engine::create(tmp.db(), schema()).unwrap();
+        db.append(rows, None, Fault::None).unwrap();
+        db.migrate(1, Fault::None).unwrap();
+        codes.push(city_entries(&db.snapshot().unwrap(), 1));
+    }
+    let expected = vec![
+        (0, "apple".to_owned()),
+        (1, "fig".to_owned()),
+        (2, "pear".to_owned()),
+    ];
+    assert_eq!(codes[0], expected);
+    assert_eq!(codes[1], expected);
+}

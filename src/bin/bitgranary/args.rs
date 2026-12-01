@@ -57,6 +57,10 @@ pub(super) enum Command {
         segment: u64,
         options: WriteOptions,
     },
+    Migrate {
+        segment: u64,
+        options: WriteOptions,
+    },
     Sweep {
         keep: usize,
         options: WriteOptions,
@@ -205,6 +209,11 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<Command> {
             let options = input.write_options(false, false, Change::Index)?.fault;
             Command::Rewrite { segment, options }
         }
+        "migrate" => {
+            let segment = input.value("segment ID")?;
+            let options = input.write_options(false, false, Change::Migrate)?.fault;
+            Command::Migrate { segment, options }
+        }
         "sweep" => {
             let Tail { fault, keep, .. } = input.write_options(false, true, Change::Sweep)?;
             Command::Sweep {
@@ -265,6 +274,7 @@ fn parse_mode(value: &str) -> Result<Mode> {
 enum Change {
     Append,
     Index,
+    Migrate,
     Delete,
     Sweep,
     Preview,
@@ -277,7 +287,8 @@ impl Change {
         }
         match point {
             Checkpoint::BeforeIndex => {
-                matches!(self, Self::Index) || matches!(self, Self::Append) && has_column
+                matches!(self, Self::Index | Self::Migrate)
+                    || matches!(self, Self::Append) && has_column
             }
             Checkpoint::BeforeSweep | Checkpoint::DuringSweep => matches!(self, Self::Sweep),
             Checkpoint::AfterArtifacts | Checkpoint::BeforePublish | Checkpoint::AfterPublish => {

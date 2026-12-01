@@ -1,4 +1,4 @@
-use super::{ColumnData, Kind, LiveFile, read_segment};
+use super::{ColumnData, Kind, LiveFile, TextOrder, read_segment};
 use crate::{Error, Generation, Result, Snapshot};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6,6 +6,8 @@ pub struct DictionaryLayout {
     pub segment: u64,
     pub column: String,
     pub data_generation: Generation,
+    /// How the stored dictionary assigns codes to values.
+    pub order: TextOrder,
     pub entries: Vec<DictionaryEntry>,
     pub physical_nulls: u32,
     pub visible_nulls: u32,
@@ -62,6 +64,7 @@ impl Snapshot {
             segment,
             column: column.to_owned(),
             data_generation: files.created,
+            order: page.order(),
             entries,
             physical_nulls,
             visible_nulls,

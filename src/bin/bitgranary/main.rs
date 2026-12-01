@@ -1,5 +1,7 @@
 use bitgranary::catalog::{Checkpoint, Verification};
-use bitgranary::maintenance::{FileRole, PostingLayout, RewriteReport, SegmentLayout, SweepPlan};
+use bitgranary::maintenance::{
+    FileRole, MigrateReport, PostingLayout, RewriteReport, SegmentLayout, SweepPlan,
+};
 use bitgranary::predicate::{Access, QueryMetrics, parse_literal};
 use bitgranary::segments::DictionaryLayout;
 use bitgranary::{Column, Engine, Error, Expr, Fault, Result, Schema, Value};
@@ -33,6 +35,7 @@ Commands:
   build-index <seg> <col>   Build or replace one segment's index
   delete <id,id,...>        Mark rows in one segment dead
   rewrite <seg>             Recompress the segment's index
+  migrate <seg>             Re-encode one segment's text dictionaries in sorted UTF-8 order
   sweep [--keep <n>]        Reclaim files unreachable from retained generations
   sweep-plan [--keep <n>]   Inspect currently reclaimable files and sizes
 
@@ -295,6 +298,10 @@ fn execute(path: &Path, command: Command, output: &mut impl Write) -> Result<()>
             let hook = stop_at(options);
             write_rewrite(output, engine.rewrite(segment, options.fault(&hook))?)?;
         }
+        Command::Migrate { segment, options } => {
+            let hook = stop_at(options);
+            write_migrate(output, engine.migrate(segment, options.fault(&hook))?)?;
+        }
         Command::Sweep { keep, options } => {
             let hook = stop_at(options);
             let report = engine.sweep(keep, options.fault(&hook))?;
@@ -459,10 +466,11 @@ fn write_posting(output: &mut impl Write, layout: PostingLayout) -> io::Result<(
 fn write_dictionary(output: &mut impl Write, dictionary: DictionaryLayout) -> io::Result<()> {
     writeln!(
         output,
-        "segment={} column={} data_generation={} values={} physical_nulls={} visible_nulls={}",
+        "segment={} column={} data_generation={} order={} values={} physical_nulls={} visible_nulls={}",
         dictionary.segment,
         dictionary.column,
         dictionary.data_generation,
+        dictionary.order,
         dictionary.entries.len(),
         dictionary.physical_nulls,
         dictionary.visible_nulls
@@ -515,5 +523,28 @@ fn write_rewrite(output: &mut impl Write, report: RewriteReport) -> io::Result<(
         report.layout.cardinality,
         report.layout.sparse_blocks,
         report.layout.dense_blocks
+    )
+}
+
+fn write_migrate(output: &mut impl Write, report: MigrateReport) -> io::Result<()> {
+    let (bits, sparse, dense) = report.layout.map_or((0, 0, 0), |layout| {
+        (
+            layout.cardinality,
+            layout.sparse_blocks,
+            layout.dense_blocks,
+        )
+    });
+    writeln!(
+        output,
+        "generation={} segment={} prior_bytes={} segment_bytes={} changed={} index_rebuilt={} index_bits={} sparse={} dense={}",
+        report.generation,
+        report.segment,
+        report.previous_bytes,
+        report.artifact_bytes,
+        u8::from(report.changed),
+        u8::from(report.index_rebuilt),
+        bits,
+        sparse,
+        dense
     )
 }
