@@ -61,16 +61,35 @@ impl Encoder {
 
 pub(crate) struct Decoder<'a> {
     rest: &'a [u8],
+    original_len: usize,
     label: &'static str,
 }
 
 impl<'a> Decoder<'a> {
     pub fn new(bytes: &'a [u8], label: &'static str) -> Self {
-        Self { rest: bytes, label }
+        Self {
+            rest: bytes,
+            original_len: bytes.len(),
+            label,
+        }
     }
 
     pub fn remaining(&self) -> usize {
         self.rest.len()
+    }
+
+    /// Number of bytes consumed from this decoder since it was created. Lazy
+    /// readers use it as an absolute offset into the decoder's original slice.
+    pub fn consumed(&self) -> usize {
+        self.original_len - self.rest.len()
+    }
+
+    /// Splits off every still-unread byte, leaving the decoder empty. Lazy
+    /// artifact readers retain this slice for later on-demand decoding.
+    pub fn take_remaining(&mut self) -> &'a [u8] {
+        let remaining = self.rest;
+        self.rest = &[];
+        remaining
     }
 
     pub fn take(&mut self, len: usize) -> Result<&'a [u8]> {

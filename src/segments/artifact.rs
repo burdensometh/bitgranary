@@ -1,5 +1,5 @@
 use super::{ColumnData, ColumnPage, Schema};
-use crate::bitmap::{Bitmap, ColumnIndex};
+use crate::bitmap::{Bitmap, ColumnIndex, LazyIndex};
 use crate::wire::{Encoder, frame, read, unframe, write_new};
 use crate::{Error, Generation, Result, RowId};
 use std::path::{Path, PathBuf};
@@ -137,6 +137,33 @@ impl IndexFile {
             column.dictionary().len(),
         )?;
         input.finish()?;
+        Ok((index, bytes.len() as u64))
+    }
+
+    /// Opens an index lazily: the NULL bitmap and the posting key directory are
+    /// read immediately, while value posting bitmaps stay encoded until the
+    /// predicate path asks for them. The whole artifact is still loaded, so the
+    /// reported byte count matches [`Self::read`]; only container decoding is
+    /// deferred.
+    pub fn read_lazy(
+        root: &Path,
+        files: &SegmentFiles,
+        reference: IndexFileRef,
+        column: &ColumnData,
+    ) -> Result<(LazyIndex, u64)> {
+        let bytes = read(&root.join(files.index_path_for(reference)))?;
+        let mut input = unframe(&bytes, INDEX, "column index")?;
+        if input.u64()? != files.id
+            || input.u64()? != reference.generation
+            || input.u16()? as usize != reference.column
+        {
+            return Err(input.error("identity differs from manifest"));
+        }
+        if input.u8()? != column.kind().tag() {
+            return Err(input.error("column type differs from segment"));
+        }
+        let index =
+            LazyIndex::decode(input, column.kind(), files.count, column.dictionary().len())?;
         Ok((index, bytes.len() as u64))
     }
 

@@ -8,7 +8,7 @@ use container::Container;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-pub(crate) use index::{ColumnIndex, Key};
+pub(crate) use index::{ColumnIndex, Key, LazyIndex};
 
 pub const BLOCK_BITS: u32 = 1024;
 pub const SPARSE_MAX: usize = 64;
@@ -298,5 +298,46 @@ impl Bitmap {
             previous = Some(key);
         }
         Ok(Self { limit, blocks })
+    }
+
+    /// Walks an encoded bitmap without materializing its containers.
+    ///
+    /// Only the structural frame (row limit, block directory and each
+    /// container's layout header) is validated; the sparse offset and dense
+    /// word payloads are skipped byte-wise. This lets a reader build a
+    /// directory over postings that stay encoded until a predicate actually
+    /// needs them. The returned length is the exact number of payload bytes
+    /// the bitmap occupies, so the caller can slice it out of the buffer.
+    pub(crate) fn skip_encoded(input: &mut Decoder<'_>, limit: u32) -> Result<usize> {
+        // Capture the start before consuming the bitmap's own row-limit word so
+        // the returned length covers the complete encoded bitmap.
+        let start = input.remaining();
+        let stored_limit = input.u32()?;
+        if stored_limit != limit {
+            return Err(input.error("bitmap row limit does not match the containing artifact"));
+        }
+        let max_blocks = limit.div_ceil(BLOCK_BITS);
+        let count = input.count(max_blocks as usize, 7)?;
+        let mut previous = None;
+        for _ in 0..count {
+            let key = input.u32()?;
+            if key >= max_blocks || previous.is_some_and(|last| key <= last) {
+                return Err(input.error("unordered or out-of-range block key"));
+            }
+            let valid_end = (limit - key * BLOCK_BITS).min(BLOCK_BITS) as u16;
+            let dense = input.u8()?;
+            let len = input.u16()?;
+            if len == 0 || len > valid_end {
+                return Err(input.error("invalid container cardinality"));
+            }
+            let payload = match dense {
+                0 if usize::from(len) <= SPARSE_MAX => usize::from(len) * 2,
+                1 if usize::from(len) > SPARSE_MAX => 16 * 8,
+                _ => return Err(input.error("unknown or noncanonical container tag")),
+            };
+            input.take(payload)?;
+            previous = Some(key);
+        }
+        Ok(start - input.remaining())
     }
 }
