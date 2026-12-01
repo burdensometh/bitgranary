@@ -98,7 +98,7 @@ impl Snapshot {
         let (page, _) = read_segment(self.artifacts(), files, self.schema())?;
         let (live, _) = LiveFile::read(self.artifacts(), files)?;
         let data = &page.columns[reference.column];
-        let (index, _) = IndexFile::read(self.artifacts(), files, reference, data)?;
+        let index = IndexFile::resolve_chain(self.artifacts(), files, reference, data)?;
         let posting = match value {
             Value::Null => Some(&index.nulls),
             Value::Integer(value) => index.entries.get(&Key::Integer(*value)),
@@ -195,17 +195,32 @@ pub(crate) fn rewrite_index(
     let (index, previous_bytes) = IndexFile::read(root, files, existing, column)?;
     let compacted = index.compact(&live)?;
     compacted.verify(column, &live)?;
-    let reference = IndexFileRef {
-        generation,
-        column: existing.column,
+
+    // Share every unchanged 1,024-position block with the prior revision instead
+    // of rewriting the whole postings file. The new artifact only carries blocks
+    // that the compaction changed, and stays readable while the base is retained.
+    let delta = compacted.delta(&index)?;
+    let (reference, artifact_bytes) = if delta.is_empty() {
+        // Nothing changed; keep pointing at the existing artifact. A retained
+        // generation still resolves it without a fresh copy.
+        (existing, 0)
+    } else {
+        let reference = IndexFileRef {
+            generation,
+            column: existing.column,
+            // The base is whatever the previous reference resolved back to.
+            shared_since: existing.shared_since,
+        };
+        let bytes = IndexFile::write_delta(
+            &root.join(files.index_path_for(reference)),
+            files.id,
+            reference,
+            existing.generation,
+            column,
+            &delta,
+        )?;
+        (reference, bytes)
     };
-    let artifact_bytes = IndexFile::write(
-        &root.join(files.index_path_for(reference)),
-        files.id,
-        reference,
-        column,
-        &compacted,
-    )?;
     let report = RewriteReport {
         generation,
         segment: files.id,

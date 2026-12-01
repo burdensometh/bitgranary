@@ -284,6 +284,14 @@ impl Container {
             _ => Err(input.error("unknown or noncanonical container tag")),
         }
     }
+
+    /// Decodes one container from a standalone byte slice, requiring it to be consumed exactly.
+    pub fn decode_bytes(bytes: &[u8], valid_end: u16) -> Result<Self> {
+        let mut input = Decoder::new(bytes, "shared block");
+        let container = Self::decode(&mut input, valid_end)?;
+        input.finish()?;
+        Ok(container)
+    }
 }
 
 fn word_location(bit: u16) -> (usize, u64) {

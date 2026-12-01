@@ -8,7 +8,7 @@ use container::Container;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-pub(crate) use index::{ColumnIndex, Key};
+pub(crate) use index::{ColumnIndex, IndexDelta, Key};
 
 pub const BLOCK_BITS: u32 = 1024;
 pub const SPARSE_MAX: usize = 64;
@@ -150,6 +150,30 @@ impl Bitmap {
                 encoded_bytes: 4 + container.encoded_bytes(),
             }
         })
+    }
+
+    /// Returns the stored container for one 1,024-position block, if it has any bits.
+    pub(in crate::bitmap) fn block(&self, block: u32) -> Option<&Container> {
+        self.blocks.get(&block)
+    }
+
+    /// Every block number that carries at least one set position.
+    pub(in crate::bitmap) fn blocks(&self) -> impl Iterator<Item = u32> + '_ {
+        self.blocks.keys().copied()
+    }
+
+    /// Serializes one container with the same layout bytes used by [`Self::encode`].
+    pub(in crate::bitmap) fn encode_block(container: &Container) -> Vec<u8> {
+        let mut output = Encoder::default();
+        container.encode(&mut output);
+        output.bytes()
+    }
+
+    /// Inserts a stored container exactly as it was decoded from another bitmap.
+    pub(in crate::bitmap) fn insert_block(&mut self, block: u32, container: Container) {
+        if container.len() > 0 {
+            self.blocks.insert(block, container);
+        }
     }
 
     pub fn contains(&self, bit: u32) -> bool {

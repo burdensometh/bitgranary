@@ -56,6 +56,7 @@ impl Manifest {
             if let Some(reference) = segment.index {
                 output.u16(reference.column as u16);
                 output.u64(reference.generation);
+                output.u64(reference.shared_since);
             }
         }
         frame(MANIFEST, output)
@@ -66,6 +67,7 @@ impl Manifest {
         let generation = input.u64()?;
         let next_row = input.u64()?;
         let schema = decode_schema(&mut input)?;
+        // Each segment is at least 37 bytes; indexed segments carry 8 more.
         let count = input.count(MAX_SEGMENTS, 37)?;
         let mut segments = Vec::with_capacity(count);
         for _ in 0..count {
@@ -79,6 +81,7 @@ impl Manifest {
                 1 => Some(IndexFileRef {
                     column: input.u16()? as usize,
                     generation: input.u64()?,
+                    shared_since: input.u64()?,
                 }),
                 _ => return Err(input.error("invalid index presence tag")),
             };
@@ -126,6 +129,8 @@ impl Manifest {
                 if reference.column >= self.schema.columns().len()
                     || reference.generation < segment.created
                     || reference.generation > self.generation
+                    || reference.shared_since < segment.created
+                    || reference.shared_since > reference.generation
                 {
                     return Err(Error::corrupt("invalid index manifest reference"));
                 }

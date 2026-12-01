@@ -137,7 +137,11 @@ impl Engine {
         )?;
         let mut manifest = next_manifest(&mut state)?;
         let generation = manifest.generation;
-        let reference = column.map(|column| IndexFileRef { column, generation });
+        let reference = column.map(|column| IndexFileRef {
+            column,
+            generation,
+            shared_since: generation,
+        });
         let files = SegmentFiles {
             id: segment_id,
             first_row: page.first_row,
@@ -192,7 +196,11 @@ impl Engine {
         let index = ColumnIndex::build(data, &live)?;
         let mut manifest = next_manifest(&mut state)?;
         let generation = manifest.generation;
-        let reference = IndexFileRef { column, generation };
+        let reference = IndexFileRef {
+            column,
+            generation,
+            shared_since: generation,
+        };
         fault.reach(Checkpoint::BeforeIndex)?;
         let artifact_bytes = IndexFile::write(
             &root.join(files.index_path_for(reference)),
@@ -376,7 +384,10 @@ fn plan_sweep(state: &State, keep_recent: usize, storage: &super::Storage) -> Re
     let retained = retained_manifests(state, keep_recent, storage)?;
     let mut reachable = BTreeSet::new();
     for manifest in retained.values() {
-        reachable.extend(manifest.segments.iter().flat_map(SegmentFiles::paths));
+        for segment in &manifest.segments {
+            reachable.extend(segment.paths());
+            reachable.extend(segment.index_chain());
+        }
     }
     let mut files = Vec::new();
     for file in storage.manifest_inventory()? {

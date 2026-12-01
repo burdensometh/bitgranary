@@ -331,3 +331,203 @@ fn building_index_on_existing_rows_uses_current_live_mask() {
     );
     assert_eq!(snapshot.query(&expr, Mode::Scan).unwrap().ids, vec![3, 6]);
 }
+
+/// Appends many indexed segments so that exactly one later change can target one
+/// of them, mimicking a large table with a single updated block.
+fn many_indexed_segments(db: &Engine, segments: usize) -> Vec<u64> {
+    let mut ids = Vec::with_capacity(segments);
+    for _ in 0..segments {
+        let report = db
+            .append(
+                (0..64)
+                    .map(|row| vec![(row % 8).into(), "east".into()])
+                    .collect(),
+                Some("score"),
+                Fault::None,
+            )
+            .unwrap();
+        ids.push(report.segment);
+    }
+    ids
+}
+
+/// Builds one large indexed segment whose postings span `BLOCKS` 1,024-row
+/// chunks, with many values and periodic NULLs, so a single row deletion
+/// changes exactly one block of one posting.
+fn one_block_workload_segment(db: &Engine, blocks: u32) -> (u64, u32) {
+    let rows = blocks * bitgranary::bitmap::BLOCK_BITS;
+    let values = (0..rows)
+        .map(|row| {
+            if row % 97 == 0 {
+                vec![Value::Null, "east".into()]
+            } else {
+                vec![((row % 50) as i32).into(), "east".into()]
+            }
+        })
+        .collect();
+    let report = db.append(values, Some("score"), Fault::None).unwrap();
+    (report.segment, rows)
+}
+
+fn index_artifact_bytes(db: &Engine, segment: u64) -> u64 {
+    db.snapshot()
+        .unwrap()
+        .layout()
+        .unwrap()
+        .into_iter()
+        .find(|layout| layout.segment == segment)
+        .map(|layout| layout.index_bytes)
+        .unwrap_or(0)
+}
+
+#[test]
+fn single_block_rewrite_reuses_unchanged_physical_blocks() {
+    let tmp = Temp::new();
+    let db = fixture(&tmp.db(), Some("score"));
+    // A separate large segment carrying the ≥64-block workload.
+    let (target, rows) = one_block_workload_segment(&db, 64);
+
+    // Full rewrite of the untouched index is a no-op: it reuses its artifact.
+    let unchanged = db.rewrite(target, Fault::None).unwrap();
+    assert_eq!(unchanged.artifact_bytes, 0);
+    let baseline_bytes = index_artifact_bytes(&db, target);
+    assert!(
+        baseline_bytes > 4096,
+        "full index should span many blocks: {baseline_bytes}"
+    );
+
+    // Delete one non-NULL live row, so exactly one block of one posting changes.
+    let first_row = db
+        .snapshot()
+        .unwrap()
+        .layout()
+        .unwrap()
+        .into_iter()
+        .find(|layout| layout.segment == target)
+        .unwrap()
+        .first_row;
+    let victim = first_row + u64::from(rows / 2 + 1);
+    // The workload really has ≥64 blocks that hit a real posting before the
+    // change; only the block holding `victim` will differ afterwards.
+    let victim_value = Value::Integer(((rows / 2 + 1) % 50) as i32);
+    let layout = db
+        .snapshot()
+        .unwrap()
+        .posting_layout(target, &victim_value)
+        .unwrap();
+    assert!(
+        layout.blocks.len() >= 64,
+        "expected ≥64 hit blocks, found {}",
+        layout.blocks.len()
+    );
+    assert_eq!(db.delete(&[victim], Fault::None).unwrap().removed, 1);
+
+    let rewritten = db.rewrite(target, Fault::None).unwrap();
+    // "新增的索引工件字节" is the bytes this rewrite actually wrote: the overlay
+    // carrying the one changed block. It must stay under half a full rewrite.
+    assert!(
+        rewritten.artifact_bytes * 2 < baseline_bytes,
+        "changed-artifact bytes {} not < half of full {}",
+        rewritten.artifact_bytes,
+        baseline_bytes
+    );
+
+    // Reused and fresh blocks must jointly agree with a per-row live scan,
+    // including NULL and NOT semantics.
+    let view = db.snapshot().unwrap();
+    for text in [
+        "NOT (score = 5) OR score IS NULL",
+        "score BETWEEN 7 AND 9 OR (score IS NULL AND NOT score = 1)",
+        "NOT score = 0 AND (score <> 11 OR score >= 40)",
+        "score IS NULL OR NOT (score < 12 OR score = 23)",
+    ] {
+        let expr = Expr::parse(text).unwrap();
+        let indexed = view.query(&expr, Mode::RequireIndex).unwrap();
+        let scan = view.query(&expr, Mode::Scan).unwrap();
+        assert_eq!(indexed.ids, scan.ids, "{text}");
+        assert_eq!(indexed.counts, scan.counts, "{text}");
+    }
+    view.verify().unwrap();
+}
+
+#[test]
+fn shared_index_survives_reopen_and_sweep_then_reclaims_when_unreferenced() {
+    let tmp = Temp::new();
+    let path = tmp.db();
+    let db = fixture(&path, Some("score"));
+    let segments = many_indexed_segments(&db, 8);
+    let target = segments[2];
+    let first_row = db
+        .snapshot()
+        .unwrap()
+        .layout()
+        .unwrap()
+        .into_iter()
+        .find(|layout| layout.segment == target)
+        .unwrap()
+        .first_row;
+    db.delete(&[first_row], Fault::None).unwrap();
+    let rewritten = db.rewrite(target, Fault::None).unwrap();
+    assert!(rewritten.artifact_bytes > 0);
+    let expr = Expr::parse("score >= 2 AND NOT score = 6").unwrap();
+    let expected = db.snapshot().unwrap().query(&expr, Mode::Auto).unwrap().ids;
+
+    // Both the base and the overlay are distinct on-disk artifacts right now.
+    let object_files = || {
+        fs::read_dir(path.join("objects"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("index-{target:020}-"))
+            })
+            .count()
+    };
+    let index_objects_before = object_files();
+    assert!(
+        index_objects_before >= 2,
+        "expected a base and an overlay artifact, found {index_objects_before}"
+    );
+
+    // Reopen and sweep away the pre-rewrite generation: the new generation must
+    // still resolve its shared blocks.
+    let keep = db.snapshot().unwrap().generation();
+    drop(db);
+    let db = Engine::open(&path).unwrap();
+    assert_eq!(
+        db.snapshot_at(keep)
+            .unwrap()
+            .query(&expr, Mode::Auto)
+            .unwrap()
+            .ids,
+        expected
+    );
+    db.sweep(0, Fault::None).unwrap();
+    assert_eq!(
+        db.snapshot().unwrap().query(&expr, Mode::Auto).unwrap().ids,
+        expected
+    );
+    db.snapshot().unwrap().verify().unwrap();
+
+    // The overlay still depends on its collected base, yet the new generation
+    // remains fully readable after the sweep reclaimed that base's generation.
+    assert!(object_files() >= 2, "base and overlay still share blocks");
+    assert_eq!(
+        db.snapshot().unwrap().query(&expr, Mode::Auto).unwrap().ids,
+        expected
+    );
+
+    // Dropping the last reference releases the shared pair: `build_index` writes
+    // a fresh full artifact, after which no one points at the base or overlay.
+    db.build_index(target, "score", Fault::None).unwrap();
+    db.sweep(0, Fault::None).unwrap();
+    let plan = db.preview_sweep(0).unwrap();
+    assert!(
+        plan.files.is_empty(),
+        "shared artifacts should be reclaimed"
+    );
+    assert!(rewritten.artifact_bytes > 0);
+    db.snapshot().unwrap().verify().unwrap();
+}
