@@ -1,11 +1,13 @@
 //! Schema, column pages, typed row ingestion and segment artifacts.
 mod artifact;
 mod dictionary;
+mod fetch;
 mod page;
 mod schema;
 mod text;
 
 pub use dictionary::{DictionaryEntry, DictionaryLayout};
+pub use fetch::{FetchMetrics, FetchResult, FetchedRow};
 pub use schema::{Column, Kind, Schema, Value};
 pub use text::read_rows;
 

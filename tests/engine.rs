@@ -331,3 +331,139 @@ fn building_index_on_existing_rows_uses_current_live_mask() {
     );
     assert_eq!(snapshot.query(&expr, Mode::Scan).unwrap().ids, vec![3, 6]);
 }
+
+#[test]
+fn batch_fetch_keeps_request_order_duplicates_and_null_field_shape() {
+    let tmp = Temp::new();
+    let db = fixture(&tmp.db(), Some("score"));
+    let view = db.snapshot().unwrap();
+    // Rows 1..6 from `rows()`: (2,east) (NULL,east) (5,NULL) (9,west) (2,west) (NULL,NULL).
+    let result = view
+        .fetch(&[4, 1, 4, 2, 6, 99], &["city", "score"])
+        .unwrap();
+    assert_eq!(result.generation, 1);
+    let rows: Vec<_> = result
+        .rows
+        .iter()
+        .map(|row| (row.row, row.values.clone()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (4, Some(vec!["west".into(), 9.into()])),
+            (1, Some(vec!["east".into(), 2.into()])),
+            (4, Some(vec!["west".into(), 9.into()])),
+            (2, Some(vec!["east".into(), Value::Null])),
+            (6, Some(vec![Value::Null, Value::Null])),
+            (99, None),
+        ]
+    );
+    assert_eq!(result.metrics.rows_requested, 6);
+    assert_eq!(result.metrics.rows_found, 5);
+    assert_eq!(result.metrics.rows_absent, 1);
+
+    let subset = view.fetch(&[3], &["city"]).unwrap();
+    assert_eq!(subset.rows[0].values, Some(vec![Value::Null]));
+
+    assert!(view.fetch(&[1], &["missing"]).is_err());
+}
+
+#[test]
+fn batch_fetch_reads_each_touched_segment_at_most_once_and_skips_dead_pages() {
+    let tmp = Temp::new();
+    let db = fixture(&tmp.db(), Some("score"));
+    db.ingest(Input::new(b"4\tnorth\n"), None, Fault::None)
+        .unwrap();
+    db.ingest(Input::new(b"5\tsouth\n"), None, Fault::None)
+        .unwrap();
+    // Row 7 is the only row of segment 2, so that segment becomes fully dead.
+    db.delete(&[7], Fault::None).unwrap();
+    let view = db.snapshot().unwrap();
+    assert_eq!(view.layout().unwrap().len(), 3);
+
+    // Interleave rows from all three segments, including the deleted ones.
+    let rows = [1, 7, 3, 8, 5, 9, 2, 6, 7, 4];
+    let result = view.fetch(&rows, &["score"]).unwrap();
+    assert_eq!(result.rows.len(), rows.len());
+    assert_eq!(result.metrics.segments_touched, 3);
+    // Segment 2 holds only the deleted row 7, so its page stays unread.
+    assert_eq!(result.metrics.segments_read, 2);
+    assert_eq!(result.metrics.rows_found, 7);
+    assert_eq!(result.metrics.rows_absent, 3);
+    let expected: Vec<Option<Vec<Value>>> = vec![
+        Some(vec![2.into()]),    // 1
+        None,                    // 7, deleted
+        Some(vec![5.into()]),    // 3
+        Some(vec![5.into()]),    // 8, segment 3
+        Some(vec![2.into()]),    // 5
+        None,                    // 9, past the end
+        Some(vec![Value::Null]), // 2, present but NULL
+        Some(vec![Value::Null]), // 6, present but NULL
+        None,                    // 7 again
+        Some(vec![9.into()]),    // 4
+    ];
+    let actual: Vec<Option<Vec<Value>>> =
+        result.rows.iter().map(|row| row.values.clone()).collect();
+    assert_eq!(actual, expected);
+    assert!(
+        result
+            .rows
+            .iter()
+            .zip(rows)
+            .all(|(row, request)| row.row == request)
+    );
+
+    // A batch touching only live rows of one segment loads only that page.
+    let focused = view.fetch(&[1, 2, 1], &["city"]).unwrap();
+    assert_eq!(focused.metrics.segments_touched, 1);
+    assert_eq!(focused.metrics.segments_read, 1);
+}
+
+#[test]
+fn batch_fetch_holds_one_generation_across_delete_rewrite_and_sweep() {
+    let tmp = Temp::new();
+    let db = fixture(&tmp.db(), Some("score"));
+    let view = db.snapshot().unwrap();
+    let before = view.fetch(&[1, 5, 6], &["score", "city"]).unwrap();
+    assert_eq!(before.generation, 1);
+
+    db.delete(&[1, 6], Fault::None).unwrap();
+    db.rewrite(1, Fault::None).unwrap();
+    db.sweep(1, Fault::None).unwrap();
+
+    // The pinned view still answers from generation 1 regardless of later churn.
+    let after = view.fetch(&[1, 5, 6], &["score", "city"]).unwrap();
+    assert_eq!(after.generation, 1);
+    assert_eq!(after, before);
+    assert_eq!(after.rows[0].values, Some(vec![2.into(), "east".into()]));
+
+    // A fresh snapshot sees the deletions.
+    let fresh = db.snapshot().unwrap();
+    let current = fresh.fetch(&[1, 5, 6], &["score", "city"]).unwrap();
+    assert_eq!(current.generation, after.generation + 2);
+    assert_eq!(current.rows[0].values, None);
+    assert_eq!(current.rows[1].values, Some(vec![2.into(), "west".into()]));
+    assert_eq!(current.rows[2].values, None);
+}
+
+#[test]
+fn batch_fetch_can_read_a_retained_generation_after_rewrite() {
+    let tmp = Temp::new();
+    let db = fixture(&tmp.db(), Some("score"));
+    db.delete(&[2], Fault::None).unwrap();
+    db.rewrite(1, Fault::None).unwrap();
+    // Keep recent history so generation 1 stays addressable after the rewrite.
+    db.sweep(3, Fault::None).unwrap();
+    let old = db.snapshot_at(1).unwrap();
+    assert_eq!(
+        old.fetch(&[2], &["score"]).unwrap().rows[0].values,
+        Some(vec![Value::Null])
+    );
+    assert!(matches!(
+        db.snapshot_at(0),
+        Err(Error::MissingGeneration(0))
+    ));
+    let live = db.snapshot().unwrap();
+    assert_eq!(live.generation(), 3);
+    assert_eq!(live.fetch(&[2], &["score"]).unwrap().rows[0].values, None);
+}

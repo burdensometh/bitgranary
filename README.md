@@ -22,6 +22,7 @@ db=$(mktemp -d)/demo
 "$bin" "$db" query "score >= 8 AND city = 'west'"
 "$bin" "$db" classify "score >= 8 AND city = 'west'" --mode scan
 "$bin" "$db" cursor "score >= 8" 2
+"$bin" "$db" fetch 1,3,3,42 --fields score
 "$bin" "$db" delete 2,4
 "$bin" "$db" rewrite 1
 "$bin" "$db" layout
@@ -42,7 +43,9 @@ A writer synchronizes new immutable artifacts and a manifest before replacing `C
 
 Use `--generation <n>` on read commands to read a retained generation. A CLI cursor continuation has the form `v1:<generation>:<last-row>`. Use the same expression and pass the received token with `--from`. In-process cursors hold their snapshot open. A serialized token identifies a position in a retained generation. `sweep --keep <n>` preserves the latest generation, the requested recent history and active in-process leases.
 
-The public library entry points are `Engine::create`, `Engine::open`, `append`, `ingest`, `build_index`, `delete`, `rewrite` and `sweep`. Read via `snapshot` or `snapshot_at`, then use `query`, `classify`, `explain`, `row`, `cursor`, `verify` or layout inspection. `Engine::resume` reloads a retained cursor position.
+`Snapshot::fetch` (CLI `fetch`) performs a batched point lookup by logical row ID. It returns one result per requested row in request order, keeps duplicate row IDs and the requested field order, and distinguishes an absent row (`None`) from a present row whose field is NULL (`Some(Value::Null)`). A batch is pinned to one generation: concurrent deletes, rewrites and sweeps cannot change its answer. Each touched segment reads its live mask at most once and its data page at most once, and a segment with no live requested row never loads its page. The CLI prints `row=<id>\tabsent` for missing or dead rows and follows with the batch metrics.
+
+The public library entry points are `Engine::create`, `Engine::open`, `append`, `ingest`, `build_index`, `delete`, `rewrite` and `sweep`. Read via `snapshot` or `snapshot_at`, then use `query`, `classify`, `explain`, `row`, `fetch`, `cursor`, `verify` or layout inspection. `Engine::resume` reloads a retained cursor position.
 
 ## Controlled interruption
 

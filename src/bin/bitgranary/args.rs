@@ -30,6 +30,11 @@ pub(super) enum Command {
         options: ReadOptions,
     },
     Row(RowId, Option<Generation>),
+    Fetch {
+        rows: Vec<RowId>,
+        fields: Option<Vec<String>>,
+        generation: Option<Generation>,
+    },
     Verify(Option<Generation>),
     Layout(Option<Generation>),
     Posting {
@@ -145,6 +150,30 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<Command> {
             let (options, _) = input.read_options(false, false)?;
             Command::Row(id, options.generation)
         }
+        "fetch" | "fetch-rows" => {
+            let text = input.text("comma-separated row IDs")?;
+            let rows = parse_row_list(&text)?;
+            let mut fields = None;
+            let mut generation = None;
+            while let Some(option) = input.option()? {
+                match option.as_str() {
+                    "--fields" if fields.is_none() => {
+                        fields = Some(parse_field_list(&input.text("field list")?)?)
+                    }
+                    "--generation" if generation.is_none() => {
+                        generation = Some(input.value("generation")?)
+                    }
+                    _ => {
+                        return Err(invalid(format!("unexpected or repeated option {option:?}")));
+                    }
+                }
+            }
+            Command::Fetch {
+                rows,
+                fields,
+                generation,
+            }
+        }
         "verify" | "layout" => {
             let (options, _) = input.read_options(false, false)?;
             if name == "verify" {
@@ -250,6 +279,18 @@ fn number<T: FromStr>(text: &str, label: &str) -> Result<T> {
     }
     text.parse()
         .map_err(|_| invalid(format!("{label} outside supported range")))
+}
+
+fn parse_row_list(text: &str) -> Result<Vec<RowId>> {
+    text.split(',').map(|part| number(part, "row ID")).collect()
+}
+
+fn parse_field_list(text: &str) -> Result<Vec<String>> {
+    let fields: Vec<String> = text.split(',').map(str::to_owned).collect();
+    if fields.iter().any(|field| field.is_empty()) {
+        return Err(invalid("field list must contain non-empty column names"));
+    }
+    Ok(fields)
 }
 
 fn parse_mode(value: &str) -> Result<Mode> {

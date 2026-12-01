@@ -25,6 +25,7 @@ step explain "$expr"
 step query "$expr"
 step query "$expr" --mode scan
 step cursor "$expr" 2
+step fetch 1,2,4,2,99 --fields score
 step delete 2,4,4
 step rewrite 1
 step query "$expr"

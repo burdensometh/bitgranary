@@ -2,7 +2,7 @@ use bitgranary::catalog::{Checkpoint, Verification};
 use bitgranary::maintenance::{FileRole, PostingLayout, RewriteReport, SegmentLayout, SweepPlan};
 use bitgranary::predicate::{Access, QueryMetrics, parse_literal};
 use bitgranary::segments::DictionaryLayout;
-use bitgranary::{Column, Engine, Error, Expr, Fault, Result, Schema, Value};
+use bitgranary::{Column, Engine, Error, Expr, Fault, FetchMetrics, Result, Schema, Value};
 use std::env;
 use std::ffi::OsString;
 use std::fs::File;
@@ -24,6 +24,7 @@ Commands:
   explain <expression>      Report the per-segment access path
   cursor <expression> <n>   Fetch a page; resume with --from <v1 token>
   row <id>                  Read one visible row
+  fetch <id,id,...>         Batch-read rows; optional --fields <col,col,...>
   verify                    Verify v1 structure and posting semantics
   layout                    Inspect live and indexed container layout
   posting <seg> <literal>   Inspect physical and visible bits in a value posting
@@ -208,6 +209,45 @@ fn execute(path: &Path, command: Command, output: &mut impl Write) -> Result<()>
                 writeln!(output, "row={id} absent")?;
             }
         }
+        Command::Fetch {
+            rows,
+            fields,
+            generation,
+        } => {
+            let snapshot = view(
+                &engine,
+                ReadOptions {
+                    generation,
+                    ..ReadOptions::default()
+                },
+            )?;
+            let names: Vec<&str> = match &fields {
+                Some(fields) => fields.iter().map(String::as_str).collect(),
+                None => snapshot
+                    .schema()
+                    .columns()
+                    .iter()
+                    .map(Column::name)
+                    .collect(),
+            };
+            let result = snapshot.fetch(&rows, &names)?;
+            writeln!(output, "generation={}", result.generation)?;
+            for (request, fetched) in rows.iter().zip(&result.rows) {
+                debug_assert_eq!(*request, fetched.row);
+                write!(output, "row={}", fetched.row)?;
+                match &fetched.values {
+                    Some(values) => {
+                        for value in values {
+                            write!(output, "\t")?;
+                            write_value(output, value)?;
+                        }
+                    }
+                    None => write!(output, "\tabsent")?,
+                }
+                writeln!(output)?;
+            }
+            write_fetch_metrics(output, result.metrics)?;
+        }
         Command::Verify(generation) => {
             let snapshot = view(
                 &engine,
@@ -360,6 +400,20 @@ fn write_metrics(output: &mut impl Write, metrics: QueryMetrics) -> io::Result<(
         metrics.dictionary_entries_examined,
         metrics.row_evaluations,
         metrics.result_ids_enumerated
+    )
+}
+
+fn write_fetch_metrics(output: &mut impl Write, metrics: FetchMetrics) -> io::Result<()> {
+    writeln!(
+        output,
+        "segments_touched={} segments_read={} live_bytes={} data_bytes={} rows_requested={} rows_found={} rows_absent={}",
+        metrics.segments_touched,
+        metrics.segments_read,
+        metrics.live_bytes,
+        metrics.data_bytes,
+        metrics.rows_requested,
+        metrics.rows_found,
+        metrics.rows_absent
     )
 }
 
