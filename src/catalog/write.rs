@@ -1,3 +1,4 @@
+use super::disk::PendingRecord;
 use super::{Engine, Manifest, State};
 use crate::bitmap::{Bitmap, ColumnIndex};
 use crate::maintenance::{
@@ -10,6 +11,7 @@ use crate::segments::{
 use crate::{Error, Generation, Result, RowId, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs;
 use std::io::BufRead;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -181,35 +183,120 @@ impl Engine {
         column: &str,
         fault: Fault<'_>,
     ) -> Result<RewriteReport> {
-        let mut state = self.state()?;
-        let column = state.latest.schema.resolve(column)?;
-        let (offset, files) = state.latest.segment(segment)?;
+        self.build_index_detached(segment, column, fault)?
+            .publish(fault)
+    }
+
+    /// Starts a single-segment index build that runs while foreground writes continue.
+    ///
+    /// The immutable index object is prepared under the reserved generation without changing the
+    /// visible manifest, so `append`, `ingest`, `delete` and unrelated rewrites may commit in the
+    /// meantime. The returned [`PendingRewrite`] must be published or abandoned. A published
+    /// rewrite rebases onto the current manifest: it keeps every concurrent append and carries the
+    /// segment's current live revision, so rows deleted during the build stay deleted.
+    pub fn build_index_detached(
+        &self,
+        segment: u64,
+        column: &str,
+        fault: Fault<'_>,
+    ) -> Result<PendingRewrite> {
+        self.start_index_build(segment, column, None, fault)
+    }
+
+    /// Shared detached build. `rewrites` names the column a `rewrite` requires the segment to
+    /// still index; `None` is an explicit `build_index` that may target any column.
+    fn start_index_build(
+        &self,
+        segment: u64,
+        column: &str,
+        rewrites: Option<usize>,
+        fault: Fault<'_>,
+    ) -> Result<PendingRewrite> {
+        let state = self.state()?;
+        let (_, files) = state.latest.segment(segment)?;
         let files = files.clone();
-        let root = self.storage.artifacts();
-        let (page, _) = read_segment(root, &files, &state.latest.schema)?;
-        let (live, _) = LiveFile::read(root, &files)?;
+        let column = state.latest.schema.resolve(column)?;
+        let schema = state.latest.schema.clone();
+        drop(state);
+
+        let page = read_segment(self.storage.artifacts(), &files, &schema)?.0;
+        let (live, _) = LiveFile::read(self.storage.artifacts(), &files)?;
         let data = &page.columns[column];
         let index = ColumnIndex::build(data, &live)?;
-        let mut manifest = next_manifest(&mut state)?;
-        let generation = manifest.generation;
-        let reference = IndexFileRef { column, generation };
+        let previous_bytes = match files.index {
+            Some(existing) => fs::metadata(
+                self.storage
+                    .artifacts()
+                    .join(files.index_path_for(existing)),
+            )
+            .map(|meta| meta.len())
+            .unwrap_or(0),
+            None => 0,
+        };
         fault.reach(Checkpoint::BeforeIndex)?;
+
+        let mut state = self.state()?;
+        let reserve = reserve(&mut state)?;
+        let generation = reserve.generation;
+        let reference = IndexFileRef { column, generation };
+        let path = files.index_path_for(reference);
+        state.pending.insert(
+            generation,
+            PendingRecord {
+                generation,
+                segment: files.id,
+                segment_created: files.created,
+                column,
+            },
+        );
+        self.persist_pending(&state)?;
+        drop(state);
+        // Write and sync the object while the catalog lock is free. A catalog change since the
+        // build only surfaces when the rewrite is published or queried through `conflict`.
         let artifact_bytes = IndexFile::write(
-            &root.join(files.index_path_for(reference)),
+            &self.storage.artifacts().join(&path),
             files.id,
             reference,
             data,
             &index,
         )?;
-        manifest.segments[offset].index = Some(reference);
-        self.publish(&mut state, manifest, fault)?;
-        Ok(RewriteReport {
+        self.storage.sync_artifacts()?;
+        Ok(PendingRewrite {
+            engine: self.clone(),
             generation,
-            segment,
-            previous_bytes: 0,
+            segment: files.id,
+            created: files.created,
+            column,
+            expects_column: rewrites,
+            reference,
             artifact_bytes,
+            previous_bytes,
             layout: index.stats(),
+            active: true,
         })
+    }
+
+    /// Rewrites one segment's indexed postings without changing its row data.
+    ///
+    /// This borrows the detached single-segment index build, so it also runs beside other
+    /// foreground commits. The live revision is resolved at publication, not at build time.
+    pub fn rewrite(&self, segment: u64, fault: Fault<'_>) -> Result<RewriteReport> {
+        self.rewrite_detached(segment, fault)?.publish(fault)
+    }
+
+    /// Starts a detached rewrite of one segment's posted index. Uses the segment's current
+    /// indexed column; see [`Engine::build_index_detached`] for the publication contract.
+    pub fn rewrite_detached(&self, segment: u64, fault: Fault<'_>) -> Result<PendingRewrite> {
+        let state = self.state()?;
+        let (_, files) = state.latest.segment(segment)?;
+        let existing = files
+            .index
+            .ok_or_else(|| Error::invalid("segment has no index to rewrite"))?;
+        let column = state.latest.schema.columns()[existing.column]
+            .name()
+            .to_owned();
+        drop(state);
+        self.start_index_build(segment, &column, Some(existing.column), fault)
     }
 
     /// Marks logical rows dead in one segment. A repeated delete is a no-op.
@@ -255,25 +342,6 @@ impl Engine {
         })
     }
 
-    /// Rewrites one segment's indexed postings without changing its row data or live revision.
-    pub fn rewrite(&self, segment: u64, fault: Fault<'_>) -> Result<RewriteReport> {
-        let mut state = self.state()?;
-        let (offset, files) = state.latest.segment(segment)?;
-        let files = files.clone();
-        let mut manifest = next_manifest(&mut state)?;
-        let generation = manifest.generation;
-        fault.reach(Checkpoint::BeforeIndex)?;
-        let (reference, report) = maintenance::rewrite_index(
-            self.storage.artifacts(),
-            &manifest.schema,
-            &files,
-            generation,
-        )?;
-        manifest.segments[offset].index = Some(reference);
-        self.publish(&mut state, manifest, fault)?;
-        Ok(report)
-    }
-
     fn publish(&self, state: &mut State, manifest: Manifest, fault: Fault<'_>) -> Result<()> {
         let head = state.head.advance(manifest.generation)?;
         self.storage.sync_artifacts()?;
@@ -288,6 +356,209 @@ impl Engine {
         result?;
         fault.reach(Checkpoint::AfterPublish)?;
         Ok(())
+    }
+
+    /// Reclaims this rewrite's reservation in the in-memory catalog. Its object is unlinked by
+    /// the caller, which owns the handle. Infallible with respect to logical state: a second
+    /// abandon is a no-op.
+    fn discard_pending(&self, generation: Generation) -> Result<()> {
+        let mut state = self.state()?;
+        discard(&mut state, generation);
+        self.persist_pending(&state)
+    }
+
+    fn persist_pending(&self, state: &State) -> Result<()> {
+        let records: Vec<_> = state.pending.values().cloned().collect();
+        self.storage.write_pending(&records)
+    }
+
+    /// Lists detached index builds that are written but not yet published, oldest first.
+    pub fn pending_rewrites(&self) -> Result<Vec<PendingRewriteInfo>> {
+        let state = self.state()?;
+        Ok(state
+            .pending
+            .values()
+            .map(|record| PendingRewriteInfo {
+                generation: record.generation,
+                segment: record.segment,
+                column: state
+                    .latest
+                    .schema
+                    .columns()
+                    .get(record.column)
+                    .map(|column| column.name().to_owned()),
+            })
+            .collect())
+    }
+
+    /// Publishes a detached build left behind by an earlier process. The build was adopted from
+    /// the durable journal when this engine opened, so its indexed column is read from that
+    /// journal rather than from the current manifest.
+    pub fn publish_pending(
+        &self,
+        generation: Generation,
+        fault: Fault<'_>,
+    ) -> Result<RewriteReport> {
+        let pending = self.reopen_pending(generation)?;
+        pending.publish(fault)
+    }
+
+    /// Abandons a detached build left behind by an earlier process, unlinking its object. A
+    /// generation that was already published or auto-abandoned is a no-op, so this is always
+    /// safe to call after a conflict.
+    pub fn abandon_pending(&self, generation: Generation) -> Result<()> {
+        if !self.state()?.pending.contains_key(&generation) {
+            return Ok(());
+        }
+        self.reopen_pending(generation)?.abandon()
+    }
+
+    /// Reconstitutes a durable pending build as a handle that [`publish`] or [`abandon`] accepts.
+    /// The object is never rewritten; only the in-memory handle is reconstructed.
+    ///
+    /// [`publish`]: PendingRewrite::publish
+    /// [`abandon`]: PendingRewrite::abandon
+    pub fn reopen_pending(&self, generation: Generation) -> Result<PendingRewrite> {
+        let state = self.state()?;
+        let record = state.pending.get(&generation).cloned().ok_or_else(|| {
+            Error::invalid(format!("generation {generation} has no pending rewrite"))
+        })?;
+        let path = record.path();
+        let bytes = match fs::metadata(self.storage.artifacts().join(&path)) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // A prior interruption left a journal entry whose object never landed. Treat the
+                // record as abandoned so the journal and disk converge.
+                let mut state = self.state()?;
+                state.pending.remove(&generation);
+                self.persist_pending(&state)?;
+                return Err(Error::invalid(format!(
+                    "pending rewrite object {path:?} is missing; it has been abandoned"
+                )));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let column = state.latest.schema.columns().get(record.column);
+        let (files, schema) = match state.latest.segment(record.segment) {
+            Ok((_, files)) => (files.clone(), state.latest.schema.clone()),
+            Err(_) => (
+                SegmentFiles {
+                    id: record.segment,
+                    first_row: 0,
+                    count: 0,
+                    created: record.segment_created,
+                    live: record.segment_created,
+                    index: None,
+                },
+                state.latest.schema.clone(),
+            ),
+        };
+        let layout = match column {
+            Some(_) if files.count > 0 => self
+                .artifact_layout(&files, &schema, record.column, generation)
+                .unwrap_or_default(),
+            _ => crate::bitmap::BitmapStats::default(),
+        };
+        let previous_bytes = match files.index {
+            Some(existing) => fs::metadata(
+                self.storage
+                    .artifacts()
+                    .join(files.index_path_for(existing)),
+            )
+            .map(|meta| meta.len())
+            .unwrap_or(0),
+            None => 0,
+        };
+        drop(state);
+        Ok(PendingRewrite {
+            engine: self.clone(),
+            generation,
+            segment: record.segment,
+            created: record.segment_created,
+            column: record.column,
+            expects_column: Some(record.column),
+            reference: IndexFileRef {
+                column: record.column,
+                generation,
+            },
+            artifact_bytes: bytes.len(),
+            previous_bytes,
+            layout,
+            active: true,
+        })
+    }
+
+    fn artifact_layout(
+        &self,
+        files: &SegmentFiles,
+        schema: &crate::Schema,
+        column: usize,
+        generation: Generation,
+    ) -> Result<crate::bitmap::BitmapStats> {
+        let (page, _) = read_segment(self.storage.artifacts(), files, schema)?;
+        let data = &page.columns[column];
+        let (index, _) = IndexFile::read(
+            self.storage.artifacts(),
+            files,
+            IndexFileRef { column, generation },
+            data,
+        )?;
+        Ok(index.stats())
+    }
+
+    /// Publishes a detached rewrite onto the manifest current at publication time.
+    ///
+    /// Concurrent appends are preserved, and the segment keeps its latest live revision, so this
+    /// never revives rows deleted while the artifact was building. If the target segment changed
+    /// in a way the rewrite cannot safely carry (it disappeared, or its indexed column moved) the
+    /// rewrite is abandoned and the caller may retry against the new layout.
+    fn publish_reserved(
+        &self,
+        pending: &mut PendingRewrite,
+        fault: Fault<'_>,
+    ) -> Result<RewriteReport> {
+        let mut state = self.state()?;
+        if let Err(err) = pending.check_current(&state) {
+            discard(&mut state, pending.generation);
+            self.persist_pending(&state)?;
+            drop(state);
+            unlink(self.storage.artifacts(), &[pending.path()]);
+            pending.active = false;
+            return Err(err);
+        }
+        let (offset, _) = state.latest.segment(pending.segment)?;
+        // When nothing committed between reserving the artifact and now, the reservation can also
+        // serve as the published generation, so a rewrite still advances the catalog by one
+        // generation exactly as a synchronous one would. Under concurrency the reservation is
+        // already behind the log and a fresh generation is allocated instead.
+        let mut manifest = if state.next_generation == pending.generation.saturating_add(1)
+            && pending.generation > state.latest.generation
+        {
+            let mut manifest = (*state.latest).clone();
+            manifest.generation = pending.generation;
+            manifest
+        } else {
+            next_manifest(&mut state)?
+        };
+        let generation = manifest.generation;
+        manifest.segments[offset].index = Some(pending.reference);
+        let result = self.publish(&mut state, manifest, fault);
+        // The reservation is dropped once the publishing manifest is visible. An `AfterPublish`
+        // interruption or an uncertain final sync still leaves the manifest visible, so it must
+        // clear the reservation too; only a publish that never became visible keeps the build.
+        if state.latest.generation == generation {
+            state.pending.remove(&pending.generation);
+            pending.active = false;
+            self.persist_pending(&state)?;
+        }
+        result?;
+        Ok(RewriteReport {
+            generation,
+            segment: pending.segment,
+            previous_bytes: pending.previous_bytes,
+            artifact_bytes: pending.artifact_bytes,
+            layout: pending.layout,
+        })
     }
 
     /// Retains at least the current generation and all in-process snapshots, then deletes unreachable files.
@@ -343,6 +614,122 @@ impl Engine {
     }
 }
 
+/// Summary of one detached index build that is awaiting publication.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingRewriteInfo {
+    pub generation: Generation,
+    pub segment: u64,
+    pub column: Option<String>,
+}
+
+/// A single-segment index build whose artifact exists on disk but whose manifest reference is
+/// not published. Foreground writes continue against the previous manifest until [`publish`] or
+/// [`abandon`] resolves it; dropping it without either leaves a sweepable orphan.
+///
+/// [`publish`]: PendingRewrite::publish
+/// [`abandon`]: PendingRewrite::abandon
+pub struct PendingRewrite {
+    engine: Engine,
+    generation: Generation,
+    segment: u64,
+    column: usize,
+    expects_column: Option<usize>,
+    reference: IndexFileRef,
+    artifact_bytes: u64,
+    previous_bytes: u64,
+    layout: crate::bitmap::BitmapStats,
+    active: bool,
+    created: u64,
+}
+
+impl PendingRewrite {
+    /// The reserved generation naming this build's object. It never becomes visible unless the
+    /// rewrite is published.
+    pub fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    pub fn segment(&self) -> u64 {
+        self.segment
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Reports what would prevent this build from publishing onto the current catalog, without
+    /// changing anything. A conflicting build can be [`abandon`]ed and retried against the new
+    /// layout.
+    ///
+    /// [`abandon`]: PendingRewrite::abandon
+    pub fn conflict(&self) -> Result<()> {
+        let state = self.engine.state()?;
+        if !state.pending.contains_key(&self.generation) {
+            return Err(Error::invalid(
+                "rewrite has already been published or abandoned",
+            ));
+        }
+        self.check_current(&state)
+    }
+
+    /// Publishes the built index onto the manifest current now, preserving concurrent appends
+    /// and the segment's current live revision. If the write is interrupted the rewrite stays
+    /// pending and can be published again.
+    pub fn publish(mut self, fault: Fault<'_>) -> Result<RewriteReport> {
+        let engine = self.engine.clone();
+        engine.publish_reserved(&mut self, fault)
+    }
+
+    /// Drops the build without publishing it and removes its unpublished object. The visible
+    /// generation is unchanged. Abandoning a rewrite that was already published or abandoned is
+    /// a no-op, so an explicit abandon is always safe after a conflict.
+    pub fn abandon(mut self) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        self.engine.discard_pending(self.generation)?;
+        unlink(self.engine.storage.artifacts(), &[self.path()]);
+        self.engine.storage.sync_artifacts()?;
+        Ok(())
+    }
+
+    fn path(&self) -> std::path::PathBuf {
+        crate::segments::index_path(self.segment, self.generation, self.column)
+    }
+
+    fn check_current(&self, state: &State) -> Result<()> {
+        let (_, files) = state.latest.segment(self.segment)?;
+        if files.created != self.created || self.column >= state.latest.schema.columns().len() {
+            return Err(Error::invalid(format!(
+                "segment {} changed identity during the rewrite; retry",
+                self.segment
+            )));
+        }
+        if let (Some(expected), Some(existing)) = (self.expects_column, files.index) {
+            if existing.column != expected {
+                return Err(Error::invalid(format!(
+                    "segment {} now indexes a different column; retry the rewrite",
+                    self.segment
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for PendingRewrite {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output
+            .debug_struct("PendingRewrite")
+            .field("generation", &self.generation)
+            .field("segment", &self.segment)
+            .field("column", &self.column)
+            .field("active", &self.active)
+            .finish()
+    }
+}
+
 fn next_manifest(state: &mut State) -> Result<Manifest> {
     let mut manifest = (*state.latest).clone();
     manifest.generation = state.next_generation;
@@ -378,6 +765,11 @@ fn plan_sweep(state: &State, keep_recent: usize, storage: &super::Storage) -> Re
     for manifest in retained.values() {
         reachable.extend(manifest.segments.iter().flat_map(SegmentFiles::paths));
     }
+    // A detached rewrite may have written objects that no published manifest names yet. Keep
+    // them until the rewrite is published or abandoned so a sweep cannot pull the build out.
+    for pending in state.pending.values() {
+        reachable.insert(pending.path());
+    }
     let mut files = Vec::new();
     for file in storage.manifest_inventory()? {
         if !retained.contains_key(&file.generation) {
@@ -394,6 +786,42 @@ fn plan_sweep(state: &State, keep_recent: usize, storage: &super::Storage) -> Re
         retained: retained.keys().copied().collect(),
         files,
     })
+}
+
+/// Allocates an unpublished generation and keeps it out of sweep until it is resolved.
+fn reserve(state: &mut State) -> Result<Reserved> {
+    let generation = state.next_generation;
+    state.next_generation = state
+        .next_generation
+        .checked_add(1)
+        .ok_or_else(|| Error::invalid("generation space exhausted"))?;
+    Ok(Reserved { generation })
+}
+
+/// Removes a reservation. Its object is unlinked by the caller.
+fn discard(state: &mut State, generation: Generation) -> PendingRecord {
+    state.pending.remove(&generation).unwrap_or(PendingRecord {
+        generation,
+        segment: 0,
+        segment_created: 0,
+        column: 0,
+    })
+}
+
+/// Best-effort removal of abandoned objects. A leftover file is an unreferenced orphan that the
+/// next sweep reclaims, so this never fails the logical abandon.
+fn unlink(root: &std::path::Path, paths: &[std::path::PathBuf]) {
+    for path in paths {
+        match fs::remove_file(root.join(path)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {}
+        }
+    }
+}
+
+struct Reserved {
+    generation: Generation,
 }
 
 fn reclaimable(role: FileRole, stored: super::disk::StoredFile) -> ReclaimableFile {

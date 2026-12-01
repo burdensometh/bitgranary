@@ -228,6 +228,21 @@ pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Atomically replaces a small metadata file through a staged rename.
+pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let staged = path.with_extension("next");
+    let mut file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&staged)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&staged, path)?;
+    Ok(())
+}
+
 pub(crate) fn sync_directory(path: &Path) -> std::io::Result<()> {
     File::open(path)?.sync_all()
 }

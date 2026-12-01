@@ -47,6 +47,7 @@ pub(super) enum Command {
     BuildIndex {
         segment: u64,
         column: String,
+        detach: bool,
         options: WriteOptions,
     },
     Delete {
@@ -55,8 +56,17 @@ pub(super) enum Command {
     },
     Rewrite {
         segment: u64,
+        detach: bool,
         options: WriteOptions,
     },
+    PublishIndex {
+        generation: Generation,
+        options: WriteOptions,
+    },
+    AbandonIndex {
+        generation: Generation,
+    },
+    Pending,
     Sweep {
         keep: usize,
         options: WriteOptions,
@@ -184,11 +194,12 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<Command> {
         "build-index" => {
             let segment = input.value("segment ID")?;
             let column = input.text("index column")?;
-            let options = input.write_options(false, false, Change::Index)?.fault;
+            let Tail { fault, detach, .. } = input.write_options(false, false, Change::Index)?;
             Command::BuildIndex {
                 segment,
                 column,
-                options,
+                detach,
+                options: fault,
             }
         }
         "delete" => {
@@ -202,8 +213,29 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<Command> {
         }
         "rewrite" => {
             let segment = input.value("segment ID")?;
+            let Tail { fault, detach, .. } = input.write_options(false, false, Change::Index)?;
+            Command::Rewrite {
+                segment,
+                detach,
+                options: fault,
+            }
+        }
+        "publish-index" => {
+            let generation = input.value("generation")?;
             let options = input.write_options(false, false, Change::Index)?.fault;
-            Command::Rewrite { segment, options }
+            Command::PublishIndex {
+                generation,
+                options,
+            }
+        }
+        "abandon-index" => {
+            let generation = input.value("generation")?;
+            input.finish()?;
+            Command::AbandonIndex { generation }
+        }
+        "pending" => {
+            input.finish()?;
+            Command::Pending
         }
         "sweep" => {
             let Tail { fault, keep, .. } = input.write_options(false, true, Change::Sweep)?;
@@ -291,6 +323,7 @@ impl Change {
 struct Tail {
     column: Option<String>,
     keep: Option<usize>,
+    detach: bool,
     fault: WriteOptions,
 }
 
@@ -381,6 +414,9 @@ impl Args {
                 }
                 "--keep" if allow_keep && tail.keep.is_none() => {
                     tail.keep = Some(self.value("generation retention count")?)
+                }
+                "--detach" if matches!(change, Change::Index) && !tail.detach => {
+                    tail.detach = true;
                 }
                 "--stop" | "--interrupt"
                     if tail.fault.stop.is_none() && tail.fault.interrupt.is_none() =>

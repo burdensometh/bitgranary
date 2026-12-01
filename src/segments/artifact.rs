@@ -48,10 +48,7 @@ impl SegmentFiles {
     }
 
     pub fn index_path_for(&self, reference: IndexFileRef) -> PathBuf {
-        PathBuf::from(format!(
-            "index-{:020}-{:020}-{:02}.v1",
-            self.id, reference.generation, reference.column
-        ))
+        index_path(self.id, reference.generation, reference.column)
     }
 
     pub fn paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
@@ -111,6 +108,15 @@ impl LiveFile {
 }
 
 pub(crate) struct IndexFile;
+
+/// The object name for one index artifact. The generation identifies the build, not the segment
+/// data, so a detached build and a later publish can disagree about which generation names the
+/// object.
+pub(crate) fn index_path(segment: u64, generation: Generation, column: usize) -> PathBuf {
+    PathBuf::from(format!(
+        "index-{segment:020}-{generation:020}-{column:02}.v1"
+    ))
+}
 
 impl IndexFile {
     pub fn read(

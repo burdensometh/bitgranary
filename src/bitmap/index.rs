@@ -53,18 +53,6 @@ impl ColumnIndex {
         Ok(index)
     }
 
-    pub fn compact(&self, live: &Bitmap) -> Result<Self> {
-        let nulls = self.nulls.intersection(live)?;
-        let mut entries = BTreeMap::new();
-        for (key, bitmap) in &self.entries {
-            let bitmap = bitmap.intersection(live)?;
-            if !bitmap.is_empty() {
-                entries.insert(*key, bitmap);
-            }
-        }
-        Ok(Self { nulls, entries })
-    }
-
     pub fn stats(&self) -> BitmapStats {
         let mut stats = self.nulls.stats();
         for bitmap in self.entries.values() {

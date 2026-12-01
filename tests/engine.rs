@@ -331,3 +331,399 @@ fn building_index_on_existing_rows_uses_current_live_mask() {
     );
     assert_eq!(snapshot.query(&expr, Mode::Scan).unwrap().ids, vec![3, 6]);
 }
+
+#[test]
+fn detached_rewrite_keeps_visible_generation_and_lets_foreground_commit() {
+    let tmp = Temp::new();
+    let db = fixture(&tmp.db(), Some("score"));
+    let pending = db.rewrite_detached(1, Fault::None).unwrap();
+    let pending_generation = pending.generation();
+    // The artifact exists, but nothing is published until the rewrite resolves.
+    assert_eq!(pending.segment(), 1);
+    assert_eq!(db.snapshot().unwrap().generation(), 1);
+    assert_eq!(
+        db.snapshot().unwrap().layout().unwrap()[0].index_generation,
+        Some(1)
+    );
+
+    // An unrelated segment can append while the rewrite is still unpublished. The reservation
+    // for the rewrite's artifact is already allocated, so the append lands on the next one.
+    let appended = db
+        .append(vec![vec![4.into(), "west".into()]], None, Fault::None)
+        .unwrap();
+    assert!(appended.generation > 1);
+
+    let report = pending.publish(Fault::None).unwrap();
+    assert_eq!(report.segment, 1);
+    let view = db.snapshot().unwrap();
+    assert_eq!(view.generation(), report.generation);
+    assert!(report.generation > appended.generation);
+    // Both the concurrent append and the rewritten index survive publication.
+    let segments = view.layout().unwrap();
+    assert_eq!(segments.len(), 2);
+    assert_eq!(segments[1].segment, 2);
+    assert_eq!(segments[0].index_generation, Some(pending_generation));
+    assert_eq!(
+        view.query(&Expr::parse("score >= 4").unwrap(), Mode::Scan)
+            .unwrap()
+            .ids,
+        vec![3, 4, 7]
+    );
+}
+
+#[test]
+fn rewrite_must_not_revive_rows_deleted_while_it_was_building() {
+    let tmp = Temp::new();
+    let db = fixture(&tmp.db(), Some("score"));
+    let pending = db.rewrite_detached(1, Fault::None).unwrap();
+    // Rows die after the posting was built but before it is published.
+    db.delete(&[4, 6], Fault::None).unwrap();
+    let report = pending.publish(Fault::None).unwrap();
+    let view = db.snapshot().unwrap();
+    assert_eq!(view.generation(), report.generation);
+    // The index file still names the deleted rows physically, but liveness wins.
+    assert_eq!(view.layout().unwrap()[0].live.cardinality, 4);
+    assert_eq!(view.row(4).unwrap(), None);
+    assert_eq!(view.row(6).unwrap(), None);
+    assert_eq!(view.verify().unwrap().live_rows, 4);
+    assert_eq!(
+        view.query(&Expr::parse("score = 9").unwrap(), Mode::RequireIndex)
+            .unwrap()
+            .ids,
+        Vec::<u64>::new()
+    );
+    assert_eq!(
+        view.query(&Expr::parse("score = 2").unwrap(), Mode::RequireIndex)
+            .unwrap()
+            .ids,
+        vec![1, 5]
+    );
+}
+
+#[test]
+fn conflicting_rewrite_can_be_abandoned_and_retried() {
+    let tmp = Temp::new();
+    let db = fixture(&tmp.db(), Some("score"));
+    // Start a rewrite of the score index, then move the segment's index onto another column.
+    let stale = db.rewrite_detached(1, Fault::None).unwrap();
+    db.build_index(1, "city", Fault::None).unwrap();
+    assert!(stale.conflict().is_err());
+    stale.abandon().unwrap();
+    assert_eq!(
+        db.snapshot().unwrap().layout().unwrap()[0]
+            .index_column
+            .as_deref(),
+        Some("city")
+    );
+    assert!(db.snapshot().unwrap().verify().is_ok());
+    // A rewrite refuses to clobber a different column, but an explicit rebuild is free to target
+    // any column; a fresh rewrite against the current layout publishes cleanly.
+    let pending = db.rewrite_detached(1, Fault::None).unwrap();
+    assert!(pending.conflict().is_ok());
+    let report = pending.publish(Fault::None).unwrap();
+    assert_eq!(db.snapshot().unwrap().generation(), report.generation);
+}
+
+#[test]
+fn abandoned_rewrite_removes_its_orphan_object_and_is_idempotent() {
+    let tmp = Temp::new();
+    let path = tmp.db();
+    let db = fixture(&path, Some("score"));
+    let pending = db.rewrite_detached(1, Fault::None).unwrap();
+    let generation = pending.generation();
+    let orphan = path
+        .join("objects")
+        .join(format!("index-00000000000000000001-{generation:020}-00.v1"));
+    assert!(orphan.is_file());
+    pending.abandon().unwrap();
+    // The unpublished object is gone; only the originally published index remains.
+    assert!(!orphan.is_file());
+    let indexes = fs::read_dir(path.join("objects"))
+        .unwrap()
+        .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+        .filter(|name| name.starts_with("index-"))
+        .count();
+    assert_eq!(indexes, 1);
+    assert!(db.snapshot().unwrap().generation() < generation);
+    assert!(db.snapshot().unwrap().verify().is_ok());
+}
+
+#[test]
+fn sweep_keeps_the_object_of_an_unpublished_rewrite() {
+    let tmp = Temp::new();
+    let path = tmp.db();
+    let db = fixture(&path, Some("score"));
+    let pending = db.rewrite_detached(1, Fault::None).unwrap();
+    let generation = pending.generation();
+    // A sweep of an unrelated history must not reclaim the pending index object.
+    db.sweep(1, Fault::None).unwrap();
+    assert!(
+        path.join("objects")
+            .join(format!("index-00000000000000000001-{generation:020}-00.v1"))
+            .is_file()
+    );
+    // It still publishes after the sweep.
+    pending.publish(Fault::None).unwrap();
+    assert_eq!(
+        db.snapshot().unwrap().layout().unwrap()[0].index_generation,
+        Some(generation)
+    );
+}
+
+#[test]
+fn old_snapshot_reads_old_index_and_new_snapshot_keeps_later_appends() {
+    let tmp = Temp::new();
+    let db = fixture(&tmp.db(), Some("score"));
+    let old = db.snapshot().unwrap();
+    let pending = db.rewrite_detached(1, Fault::None).unwrap();
+    let pending_generation = pending.generation();
+    db.append(
+        vec![
+            vec![Value::Null, "east".into()],
+            vec![8.into(), "west".into()],
+        ],
+        Some("score"),
+        Fault::None,
+    )
+    .unwrap();
+    let report = pending.publish(Fault::None).unwrap();
+    let new = db.snapshot().unwrap();
+    assert_eq!(new.generation(), report.generation);
+
+    // The old lease still reads the original index generation and its original rows.
+    let expr = Expr::parse("score = 9").unwrap();
+    assert_eq!(old.query(&expr, Mode::RequireIndex).unwrap().ids, vec![4]);
+    assert_eq!(old.generation(), 1);
+    assert_eq!(old.layout().unwrap()[0].index_generation, Some(1));
+    assert_eq!(old.verify().unwrap().indexes, 1);
+    // The published snapshot sees every concurrent append and the new index.
+    assert_eq!(new.query(&expr, Mode::RequireIndex).unwrap().ids, vec![4]);
+    assert_eq!(
+        new.layout().unwrap()[0].index_generation,
+        Some(pending_generation)
+    );
+    assert_eq!(
+        new.query(&Expr::parse("score = 8").unwrap(), Mode::RequireIndex)
+            .unwrap()
+            .ids,
+        vec![8]
+    );
+    assert_eq!(new.verify().unwrap().segments, 2);
+    // Sweeping away the old generation does not disturb the pinned old lease until it is dropped.
+    db.sweep(1, Fault::None).unwrap();
+    assert_eq!(old.query(&expr, Mode::RequireIndex).unwrap().ids, vec![4]);
+    assert_eq!(new.query(&expr, Mode::RequireIndex).unwrap().ids, vec![4]);
+}
+
+#[test]
+fn detached_root_index_build_preserves_unrelated_appends() {
+    let tmp = Temp::new();
+    let db = fixture(&tmp.db(), None);
+    db.delete(&[1, 2], Fault::None).unwrap();
+    let pending = db.build_index_detached(1, "city", Fault::None).unwrap();
+    db.append(vec![vec![5.into(), "east".into()]], None, Fault::None)
+        .unwrap();
+    let report = pending.publish(Fault::None).unwrap();
+    let view = db.snapshot().unwrap();
+    assert_eq!(view.layout().unwrap().len(), 2);
+    assert_eq!(view.layout().unwrap()[0].index.unwrap().cardinality, 4);
+    assert_eq!(view.generation(), report.generation);
+    // Segment 2 is unindexed, so `auto` mixes the rewritten index with a row scan.
+    assert_eq!(
+        view.query(&Expr::parse("city = 'east'").unwrap(), Mode::Auto)
+            .unwrap()
+            .ids,
+        vec![7]
+    );
+    // The rewrite's own column is fully index-served inside segment 1.
+    let plan = view
+        .explain(&Expr::parse("city = 'east'").unwrap(), Mode::Auto)
+        .unwrap();
+    assert_eq!(
+        plan[0].columns,
+        vec![("city".to_owned(), bitgranary::predicate::Access::Bitmap)]
+    );
+}
+
+#[test]
+fn pending_rewrite_survives_reopen_and_publishes_across_processes() {
+    let tmp = Temp::new();
+    let path = tmp.db();
+    let db = fixture(&path, Some("score"));
+    let pending = db.rewrite_detached(1, Fault::None).unwrap();
+    let generation = pending.generation();
+    // Dropping the handle without publishing models a process exit: the durable journal keeps
+    // the build and its object.
+    drop(pending);
+    drop(db);
+
+    let db = Engine::open(&path).unwrap();
+    let pending = db.pending_rewrites().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].generation, generation);
+    assert_eq!(pending[0].segment, 1);
+    assert_eq!(pending[0].column.as_deref(), Some("score"));
+
+    // Foreground work commits while the build is merely adopted.
+    let appended = db
+        .append(vec![vec![3.into(), "west".into()]], None, Fault::None)
+        .unwrap();
+    assert!(appended.generation > generation);
+
+    let report = db.publish_pending(generation, Fault::None).unwrap();
+    let view = db.snapshot().unwrap();
+    assert_eq!(view.generation(), report.generation);
+    assert_eq!(view.layout().unwrap().len(), 2);
+    assert_eq!(view.layout().unwrap()[0].index_generation, Some(generation));
+    assert!(db.pending_rewrites().unwrap().is_empty());
+    assert_eq!(
+        db.snapshot()
+            .unwrap()
+            .query(&Expr::parse("score = 3").unwrap(), Mode::Scan)
+            .unwrap()
+            .ids,
+        vec![7]
+    );
+}
+
+#[test]
+fn abandoned_pending_rewrite_clears_the_durable_journal() {
+    let tmp = Temp::new();
+    let path = tmp.db();
+    let db = fixture(&path, Some("score"));
+    let generation = db.rewrite_detached(1, Fault::None).unwrap().generation();
+    db.abandon_pending(generation).unwrap();
+    assert!(db.pending_rewrites().unwrap().is_empty());
+    assert!(!path.join("PENDING").exists());
+    // Reopening does not resurrect the abandoned build.
+    drop(db);
+    let db = Engine::open(path).unwrap();
+    assert!(db.pending_rewrites().unwrap().is_empty());
+}
+
+#[test]
+fn conflicting_publish_auto_abandons_and_survives_reopen() {
+    let tmp = Temp::new();
+    let path = tmp.db();
+    let db = fixture(&path, Some("score"));
+    let stale = db.rewrite_detached(1, Fault::None).unwrap();
+    let generation = stale.generation();
+    db.build_index(1, "city", Fault::None).unwrap();
+    // Publishing the stale build fails and, because its column no longer matches, discards it.
+    assert!(db.publish_pending(generation, Fault::None).is_err());
+    assert!(db.pending_rewrites().unwrap().is_empty());
+    drop(stale);
+
+    // The durable journal was cleared with it; reopening must not resurrect the dead build.
+    // The prior engine must release the directory lock before a new one opens it.
+    drop(db);
+    let db = Engine::open(path).unwrap();
+    assert!(db.pending_rewrites().unwrap().is_empty());
+    // Abandoning an already-resolved build is a harmless no-op.
+    assert!(db.abandon_pending(generation).is_ok());
+    assert_eq!(
+        db.snapshot().unwrap().layout().unwrap()[0]
+            .index_column
+            .as_deref(),
+        Some("city")
+    );
+    assert!(db.snapshot().unwrap().verify().is_ok());
+}
+
+#[test]
+fn detached_rewrite_under_interrupt_stays_pending_and_publishes_later() {
+    let tmp = Temp::new();
+    let path = tmp.db();
+    let db = fixture(&path, Some("score"));
+    let pending = db.rewrite_detached(1, Fault::None).unwrap();
+    let generation = pending.generation();
+    // A crash while publishing leaves the build intact and the old generation visible.
+    let result = pending.publish(Fault::Interrupt(Checkpoint::BeforePublish));
+    assert!(matches!(
+        result,
+        Err(Error::Interrupted(Checkpoint::BeforePublish))
+    ));
+    assert_eq!(db.snapshot().unwrap().generation(), 1);
+    // The reservation survives, so this engine can retry the publish. Its object was already
+    // written under the reserved generation.
+    assert_eq!(db.pending_rewrites().unwrap().len(), 1);
+    let report = db.publish_pending(generation, Fault::None).unwrap();
+    assert_eq!(db.snapshot().unwrap().generation(), report.generation);
+    assert!(db.pending_rewrites().unwrap().is_empty());
+}
+
+#[test]
+fn sweep_after_reopen_keeps_the_pending_object() {
+    let tmp = Temp::new();
+    let path = tmp.db();
+    let db = fixture(&path, Some("score"));
+    let generation = db.rewrite_detached(1, Fault::None).unwrap().generation();
+    drop(db);
+
+    let db = Engine::open(&path).unwrap();
+    // The re-adopted build protects its object; a sweep of the older history must not reclaim it.
+    db.sweep(1, Fault::None).unwrap();
+    assert!(db.snapshot().unwrap().verify().is_ok());
+    let report = db.publish_pending(generation, Fault::None).unwrap();
+    assert_eq!(
+        db.snapshot().unwrap().layout().unwrap()[0].index_generation,
+        Some(report.generation)
+    );
+}
+
+#[test]
+fn interrupted_publish_after_visibility_clears_the_reservation() {
+    let tmp = Temp::new();
+    let path = tmp.db();
+    let db = fixture(&path, Some("score"));
+    let pending = db.rewrite_detached(1, Fault::None).unwrap();
+    let generation = pending.generation();
+    // The manifest becomes visible, then the hook fires. The build must not be left pending or
+    // a later publish would write a second manifest that points at the same object.
+    let result = pending.publish(Fault::Interrupt(Checkpoint::AfterPublish));
+    assert!(matches!(
+        result,
+        Err(Error::Interrupted(Checkpoint::AfterPublish))
+    ));
+    {
+        let view = db.snapshot().unwrap();
+        assert_eq!(view.generation(), generation);
+        assert_eq!(view.layout().unwrap()[0].index_generation, Some(generation));
+    }
+    assert!(db.pending_rewrites().unwrap().is_empty());
+    drop(db);
+
+    let db = Engine::open(path).unwrap();
+    assert!(db.pending_rewrites().unwrap().is_empty());
+    assert!(db.snapshot().unwrap().verify().is_ok());
+}
+
+#[test]
+fn two_pending_builds_on_different_segments_publish_independently() {
+    let tmp = Temp::new();
+    let db = fixture(&tmp.db(), Some("score"));
+    db.append(vec![vec![6.into(), "north".into()]], None, Fault::None)
+        .unwrap();
+    let first = db.rewrite_detached(1, Fault::None).unwrap();
+    let first_generation = first.generation();
+    let second_segment = db.build_index_detached(2, "city", Fault::None).unwrap();
+    let second_generation = second_segment.generation();
+    // A delete on segment 1 races only the first build.
+    db.delete(&[1], Fault::None).unwrap();
+    let first_report = first.publish(Fault::None).unwrap();
+    let second_report = second_segment.publish(Fault::None).unwrap();
+    assert!(second_report.generation > first_report.generation);
+    let view = db.snapshot().unwrap();
+    assert!(db.pending_rewrites().unwrap().is_empty());
+    // Each build's object is named by its own reserved generation, regardless of publish order.
+    assert_eq!(
+        view.layout().unwrap()[0].index_generation,
+        Some(first_generation)
+    );
+    assert_eq!(
+        view.layout().unwrap()[1].index_generation,
+        Some(second_generation)
+    );
+    assert_eq!(view.row(1).unwrap(), None);
+    assert!(view.verify().is_ok());
+}

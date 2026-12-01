@@ -3,12 +3,12 @@ mod disk;
 mod manifest;
 mod write;
 
-pub use write::{AppendReport, Checkpoint, Fault};
+pub use write::{AppendReport, Checkpoint, Fault, PendingRewrite, PendingRewriteInfo};
 
 use crate::predicate::{self, SegmentPlan, TruthResult};
 use crate::segments::{IndexFile, LiveFile, read_segment};
 use crate::{Error, Expr, Generation, Mode, QueryResult, Result, RowId, Schema, Value};
-use disk::{Head, Storage};
+use disk::{Head, PendingRecord, Storage};
 use manifest::Manifest;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -25,6 +25,9 @@ struct State {
     latest: Arc<Manifest>,
     leases: BTreeMap<Generation, Weak<Manifest>>,
     next_generation: Generation,
+    /// Rewrite artifacts built but not yet published. Each entry reserves its generation and
+    /// protects its object files from sweep until it is published or abandoned.
+    pending: BTreeMap<Generation, PendingRecord>,
 }
 
 impl Engine {
@@ -48,6 +51,12 @@ impl Engine {
 
     fn from_storage(storage: Storage, head: Head, latest: Manifest) -> Result<Self> {
         let next_generation = storage.next_after(head.visible)?;
+        let mut pending = BTreeMap::new();
+        // A detached build committed by an earlier process is still unpublished. Re-adopt it so
+        // it protects its object from sweep and can be published or abandoned from this handle.
+        for record in storage.read_pending()? {
+            pending.insert(record.generation, record);
+        }
         Ok(Self {
             storage: Arc::new(storage),
             state: Arc::new(Mutex::new(State {
@@ -55,6 +64,7 @@ impl Engine {
                 latest: Arc::new(latest),
                 leases: BTreeMap::new(),
                 next_generation,
+                pending,
             })),
         })
     }

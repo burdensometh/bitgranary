@@ -1,7 +1,7 @@
 //! Logical deletion, index layout inspection, compaction and reclamation.
 use crate::bitmap::{Bitmap, BitmapStats, BlockLayout, Key};
-use crate::segments::{IndexFile, IndexFileRef, LiveFile, SegmentFiles, read_segment};
-use crate::{Error, Generation, Result, RowId, Schema, Snapshot, Value};
+use crate::segments::{IndexFile, LiveFile, SegmentFiles, read_segment};
+use crate::{Error, Generation, Result, RowId, Snapshot, Value};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -178,42 +178,6 @@ pub(crate) fn delete_rows(
         removed += u64::from(live.remove(position)?);
     }
     Ok((live, removed))
-}
-
-pub(crate) fn rewrite_index(
-    root: &Path,
-    schema: &Schema,
-    files: &SegmentFiles,
-    generation: Generation,
-) -> Result<(IndexFileRef, RewriteReport)> {
-    let existing = files
-        .index
-        .ok_or_else(|| Error::invalid("segment has no index to rewrite"))?;
-    let (page, _) = read_segment(root, files, schema)?;
-    let (live, _) = LiveFile::read(root, files)?;
-    let column = &page.columns[existing.column];
-    let (index, previous_bytes) = IndexFile::read(root, files, existing, column)?;
-    let compacted = index.compact(&live)?;
-    compacted.verify(column, &live)?;
-    let reference = IndexFileRef {
-        generation,
-        column: existing.column,
-    };
-    let artifact_bytes = IndexFile::write(
-        &root.join(files.index_path_for(reference)),
-        files.id,
-        reference,
-        column,
-        &compacted,
-    )?;
-    let report = RewriteReport {
-        generation,
-        segment: files.id,
-        previous_bytes,
-        artifact_bytes,
-        layout: compacted.stats(),
-    };
-    Ok((reference, report))
 }
 
 pub(crate) fn remove_obsolete<'a>(

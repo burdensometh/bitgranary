@@ -30,9 +30,12 @@ Commands:
   dictionary <seg> <col>    Inspect v1 local text codes and row counts
   schema                    Inspect declared columns and enum labels
   generations               Print retained generation numbers
-  build-index <seg> <col>   Build or replace one segment's index
+  build-index <seg> <col>   Build or replace one segment's index; --detach leaves it pending
   delete <id,id,...>        Mark rows in one segment dead
-  rewrite <seg>             Recompress the segment's index
+  rewrite <seg>             Recompress the segment's index; --detach leaves it pending
+  publish-index <gen>       Publish a pending build left by --detach
+  abandon-index <gen>       Discard a pending build and remove its unpublished object
+  pending                   List pending index builds
   sweep [--keep <n>]        Reclaim files unreachable from retained generations
   sweep-plan [--keep <n>]   Inspect currently reclaimable files and sizes
 
@@ -274,13 +277,23 @@ fn execute(path: &Path, command: Command, output: &mut impl Write) -> Result<()>
         Command::BuildIndex {
             segment,
             column,
+            detach,
             options,
         } => {
             let hook = stop_at(options);
-            write_rewrite(
-                output,
-                engine.build_index(segment, &column, options.fault(&hook))?,
-            )?;
+            let fault = options.fault(&hook);
+            if detach {
+                let pending = engine.build_index_detached(segment, &column, fault)?;
+                writeln!(
+                    output,
+                    "generation={} segment={} column={} pending=1",
+                    pending.generation(),
+                    pending.segment(),
+                    column
+                )?;
+            } else {
+                write_rewrite(output, engine.build_index(segment, &column, fault)?)?;
+            }
         }
         Command::Delete { rows, options } => {
             let hook = stop_at(options);
@@ -291,9 +304,51 @@ fn execute(path: &Path, command: Command, output: &mut impl Write) -> Result<()>
                 report.generation, report.removed, report.live_bytes_written
             )?;
         }
-        Command::Rewrite { segment, options } => {
+        Command::Rewrite {
+            segment,
+            detach,
+            options,
+        } => {
             let hook = stop_at(options);
-            write_rewrite(output, engine.rewrite(segment, options.fault(&hook))?)?;
+            let fault = options.fault(&hook);
+            if detach {
+                let pending = engine.rewrite_detached(segment, fault)?;
+                writeln!(
+                    output,
+                    "generation={} segment={} pending=1",
+                    pending.generation(),
+                    pending.segment()
+                )?;
+            } else {
+                write_rewrite(output, engine.rewrite(segment, fault)?)?;
+            }
+        }
+        Command::PublishIndex {
+            generation,
+            options,
+        } => {
+            let hook = stop_at(options);
+            write_rewrite(
+                output,
+                engine.publish_pending(generation, options.fault(&hook))?,
+            )?;
+        }
+        Command::AbandonIndex { generation } => {
+            engine.abandon_pending(generation)?;
+            writeln!(output, "generation={generation} abandoned=1")?;
+        }
+        Command::Pending => {
+            let pending = engine.pending_rewrites()?;
+            writeln!(output, "pending={}", pending.len())?;
+            for item in pending {
+                writeln!(
+                    output,
+                    "generation={} segment={} column={}",
+                    item.generation,
+                    item.segment,
+                    item.column.as_deref().unwrap_or("-")
+                )?;
+            }
         }
         Command::Sweep { keep, options } => {
             let hook = stop_at(options);

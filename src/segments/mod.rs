@@ -10,7 +10,8 @@ pub use schema::{Column, Kind, Schema, Value};
 pub use text::read_rows;
 
 pub(crate) use artifact::{
-    IndexFile, IndexFileRef, LiveFile, MAX_SEGMENTS, SegmentFiles, read_segment, write_segment,
+    IndexFile, IndexFileRef, LiveFile, MAX_SEGMENTS, SegmentFiles, index_path, read_segment,
+    write_segment,
 };
 pub(crate) use page::{Cell, ColumnData, ColumnPage, MAX_ROWS};
 pub(crate) use schema::{decode_schema, encode_schema};

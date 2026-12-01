@@ -1,5 +1,5 @@
 use super::Manifest;
-use crate::wire::{Encoder, frame, read, sync_directory, unframe, write_new};
+use crate::wire::{Encoder, frame, read, replace_file, sync_directory, unframe, write_new};
 use crate::{Error, Generation, Result};
 use std::collections::BTreeSet;
 use std::fs::{self, File, TryLockError};
@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 
 const CURRENT: &str = "CURRENT";
 const STAGED_CURRENT: &str = "CURRENT.next";
+const PENDING: &str = "PENDING";
 const HEAD: [u8; 4] = *b"BGHD";
+const PENDING_MAGIC: [u8; 4] = *b"BGPD";
 const MAX_HISTORY: usize = 65_536;
 
 pub(super) struct Storage {
@@ -142,9 +144,55 @@ impl Storage {
 
     pub fn write_manifest(&self, manifest: &Manifest) -> Result<()> {
         let bytes = manifest.encode()?;
-        let name = manifest_name(manifest.generation);
-        write_new(&self.manifests.join(name), &bytes)?;
+        let path = self.manifests.join(manifest_name(manifest.generation));
+        match write_new(&path, &bytes) {
+            // A publish retried after an interruption finds the manifest it wrote the first time.
+            // Writing the same immutable bytes again is a no-op; any other occupant is corruption.
+            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if read(&path)? != bytes {
+                    return Err(Error::corrupt(
+                        "manifest generation already names other data",
+                    ));
+                }
+                return Ok(());
+            }
+            result => result?,
+        }
         self.sync_manifests()?;
+        Ok(())
+    }
+
+    pub fn read_pending(&self) -> Result<Vec<PendingRecord>> {
+        let path = self.root.join(PENDING);
+        let bytes = match read(&path) {
+            Ok(bytes) => bytes,
+            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(err),
+        };
+        PendingRecord::decode_all(&bytes)
+    }
+
+    pub fn write_pending(&self, records: &[PendingRecord]) -> Result<()> {
+        if records.is_empty() {
+            return self.clear_pending();
+        }
+        replace_file(
+            &self.root.join(PENDING),
+            &PendingRecord::encode_all(records)?,
+        )?;
+        sync_directory(&self.root)?;
+        Ok(())
+    }
+
+    pub fn clear_pending(&self) -> Result<()> {
+        match fs::remove_file(self.root.join(PENDING)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        sync_directory(&self.root)?;
         Ok(())
     }
 
@@ -294,5 +342,59 @@ impl Head {
         }
         input.finish()?;
         Ok(Self { visible, retained })
+    }
+}
+
+/// A detached index build recorded on disk but not yet published or abandoned. `generation` names
+/// the object written for the build; `segment` and `segment_created` pin the segment identity the
+/// build was taken from, and `column` is the indexed column ordinal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingRecord {
+    pub generation: Generation,
+    pub segment: u64,
+    pub segment_created: Generation,
+    pub column: usize,
+}
+
+impl PendingRecord {
+    pub fn path(&self) -> PathBuf {
+        crate::segments::index_path(self.segment, self.generation, self.column)
+    }
+
+    pub fn encode_all(records: &[PendingRecord]) -> Result<Vec<u8>> {
+        let mut output = Encoder::default();
+        output.count(records.len())?;
+        for record in records {
+            output.u64(record.generation);
+            output.u64(record.segment);
+            output.u64(record.segment_created);
+            output.u16(
+                u16::try_from(record.column).map_err(|_| Error::invalid("column out of range"))?,
+            );
+        }
+        frame(PENDING_MAGIC, output)
+    }
+
+    pub fn decode_all(bytes: &[u8]) -> Result<Vec<PendingRecord>> {
+        let mut input = unframe(bytes, PENDING_MAGIC, "pending rewrite")?;
+        // Each record is at least 26 bytes; bound the count by the remaining payload.
+        let number = input.count(MAX_HISTORY, 26)?;
+        let mut records = Vec::with_capacity(number);
+        let mut previous = None;
+        for _ in 0..number {
+            let record = Self {
+                generation: input.u64()?,
+                segment: input.u64()?,
+                segment_created: input.u64()?,
+                column: input.u16()? as usize,
+            };
+            if previous.is_some_and(|generation| record.generation <= generation) {
+                return Err(input.error("unordered pending rewrite record"));
+            }
+            previous = Some(record.generation);
+            records.push(record);
+        }
+        input.finish()?;
+        Ok(records)
     }
 }

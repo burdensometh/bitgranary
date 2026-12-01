@@ -24,6 +24,10 @@ db=$(mktemp -d)/demo
 "$bin" "$db" cursor "score >= 8" 2
 "$bin" "$db" delete 2,4
 "$bin" "$db" rewrite 1
+"$bin" "$db" rewrite 1 --detach        # build now, publish later
+"$bin" "$db" pending                  # shows the pending build's generation
+"$bin" "$db" append fixtures/demo.tsv  # foreground work commits while it is pending
+"$bin" "$db" publish-index <generation-from-pending>
 "$bin" "$db" layout
 "$bin" "$db" posting 1 8
 "$bin" "$db" dictionary 1 city
@@ -44,8 +48,14 @@ Use `--generation <n>` on read commands to read a retained generation. A CLI cur
 
 The public library entry points are `Engine::create`, `Engine::open`, `append`, `ingest`, `build_index`, `delete`, `rewrite` and `sweep`. Read via `snapshot` or `snapshot_at`, then use `query`, `classify`, `explain`, `row`, `cursor`, `verify` or layout inspection. `Engine::resume` reloads a retained cursor position.
 
+## Background index builds
+
+A single-segment index build can run detached from the writer. `Engine::build_index_detached` and `Engine::rewrite_detached` (CLI `build-index --detach` and `rewrite --detach`) write the immutable index object under a reserved generation but leave the visible manifest untouched. Every other command — `append`, `ingest`, `delete`, another segment's rewrite — commits normally while the build is outstanding. The build is recorded in a durable `PENDING` journal, so a later process can `publish-index <gen>` it or `abandon-index <gen>` it; `pending` lists the outstanding builds. `Engine::pending_rewrites` and `Engine::publish_pending`/`abandon_pending` expose the same operations in-process, and a `PendingRewrite` handle can be published or abandoned directly.
+
+Publication rebases onto the manifest current at that moment: concurrent appends are kept, and the segment keeps its **latest live revision**, so rows deleted while the build was running stay deleted — the posting never revives them. Publishing a build whose target segment changed identity, or whose indexed column moved, fails with an explicit conflict and discards the stale object; callers may retry against the new layout. An outstanding build's object is protected from `sweep` until it is published or abandoned.
+
 ## Controlled interruption
 
-Write commands accept `--interrupt` to return 75 or `--stop` for a controlled process exit 86. Publication checkpoints are `before-index` where applicable, `after-artifacts`, `before-publish` and `after-publish`. A process exit before publication leaves the previous generation visible. A process exit after publication leaves the new generation visible. Sweep offers `before-sweep` and `during-sweep`; repeating sweep handles leftover unreferenced files.
+Write commands accept `--interrupt` to return 75 or `--stop` for a controlled process exit 86. Publication checkpoints are `before-index` where applicable, `after-artifacts`, `before-publish` and `after-publish`. A process exit before publication leaves the previous generation visible. A process exit after publication leaves the new generation visible. An interrupted publish of a detached build leaves the build pending and publishable again. Sweep offers `before-sweep` and `during-sweep`; repeating sweep handles leftover unreferenced files.
 
 See [the v1 format](docs/v1-format.md) for layouts and publication boundaries.
