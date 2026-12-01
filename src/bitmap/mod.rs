@@ -17,6 +17,18 @@ pub const SPARSE_MAX: usize = 64;
 pub enum Encoding {
     Sparse,
     Dense,
+    Run,
+}
+
+/// Selects how a bitmap container is serialized.
+///
+/// `Legacy` emits only the original v1 sparse and dense tags so that artifacts
+/// stay readable by older builds. `Compact` may additionally emit the run tag,
+/// which is the format written when an index is migrated by `rewrite`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EncodingPolicy {
+    Legacy,
+    Compact,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +46,7 @@ pub struct BitmapStats {
     pub cardinality: u64,
     pub sparse_blocks: u64,
     pub dense_blocks: u64,
+    pub run_blocks: u64,
     pub encoded_bytes: u64,
 }
 
@@ -42,11 +55,12 @@ impl BitmapStats {
         self.cardinality += other.cardinality;
         self.sparse_blocks += other.sparse_blocks;
         self.dense_blocks += other.dense_blocks;
+        self.run_blocks += other.run_blocks;
         self.encoded_bytes += other.encoded_bytes;
     }
 
     pub fn blocks(self) -> u64 {
-        self.sparse_blocks + self.dense_blocks
+        self.sparse_blocks + self.dense_blocks + self.run_blocks
     }
 }
 
@@ -122,12 +136,31 @@ impl Bitmap {
             ..BitmapStats::default()
         };
         for container in self.blocks.values() {
-            if container.is_dense() {
-                stats.dense_blocks += 1;
-            } else {
-                stats.sparse_blocks += 1;
+            match container.encoding() {
+                Encoding::Sparse => stats.sparse_blocks += 1,
+                Encoding::Dense => stats.dense_blocks += 1,
+                Encoding::Run => stats.run_blocks += 1,
             }
             stats.encoded_bytes += 4 + container.encoded_bytes();
+            stats.cardinality += container.len() as u64;
+        }
+        stats
+    }
+
+    /// Layout statistics for the bytes `encode` would produce under `policy`.
+    pub(crate) fn stats_as(&self, policy: EncodingPolicy) -> BitmapStats {
+        let mut stats = BitmapStats {
+            encoded_bytes: 8,
+            ..BitmapStats::default()
+        };
+        for container in self.blocks.values() {
+            let (encoding, bytes) = container.encoded_as(policy);
+            match encoding {
+                Encoding::Sparse => stats.sparse_blocks += 1,
+                Encoding::Dense => stats.dense_blocks += 1,
+                Encoding::Run => stats.run_blocks += 1,
+            }
+            stats.encoded_bytes += 4 + bytes;
             stats.cardinality += container.len() as u64;
         }
         stats
@@ -136,17 +169,12 @@ impl Bitmap {
     pub fn block_layout(&self) -> impl Iterator<Item = BlockLayout> + '_ {
         self.blocks.iter().map(|(block, container)| {
             let first_position = block * BLOCK_BITS;
-            let encoding = if container.is_dense() {
-                Encoding::Dense
-            } else {
-                Encoding::Sparse
-            };
             BlockLayout {
                 block: *block,
                 first_position,
                 valid_positions: (self.limit - first_position).min(BLOCK_BITS),
                 cardinality: container.len(),
-                encoding,
+                encoding: container.encoding(),
                 encoded_bytes: 4 + container.encoded_bytes(),
             }
         })
@@ -268,12 +296,12 @@ impl Bitmap {
         Ok(())
     }
 
-    pub(crate) fn encode(&self, output: &mut Encoder) -> Result<()> {
+    pub(crate) fn encode(&self, output: &mut Encoder, policy: EncodingPolicy) -> Result<()> {
         output.u32(self.limit);
         output.count(self.blocks.len())?;
         for (key, container) in &self.blocks {
             output.u32(*key);
-            container.encode(output);
+            container.encode(output, policy);
         }
         Ok(())
     }

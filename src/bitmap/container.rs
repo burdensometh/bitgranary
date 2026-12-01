@@ -1,4 +1,4 @@
-use super::{BLOCK_BITS, SPARSE_MAX};
+use super::{BLOCK_BITS, Encoding, EncodingPolicy, SPARSE_MAX};
 use crate::Result;
 use crate::wire::{Decoder, Encoder};
 
@@ -6,10 +6,14 @@ const WORD_BITS: usize = 64;
 const WORDS: usize = BLOCK_BITS as usize / WORD_BITS;
 type Words = [u64; WORDS];
 
+/// A half-open interval of logical positions inside one 1,024-bit block.
+type Run = (u16, u16);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Container {
     Sparse(Vec<u16>),
     Dense { words: Box<Words>, len: u16 },
+    Run(Vec<Run>),
 }
 
 impl Container {
@@ -26,12 +30,7 @@ impl Container {
             return Self::Sparse((start..end).collect());
         }
         let mut words = [0; WORDS];
-        for (index, word) in words.iter_mut().enumerate() {
-            let origin = (index * WORD_BITS) as u16;
-            let from = start.saturating_sub(origin).min(64);
-            let to = end.saturating_sub(origin).min(64);
-            *word = low_bits(to) & !low_bits(from);
-        }
+        fill_run(&mut words, start, end - start);
         Self::Dense {
             words: Box::new(words),
             len: end - start,
@@ -42,17 +41,64 @@ impl Container {
         match self {
             Self::Sparse(bits) => bits.len() as u16,
             Self::Dense { len, .. } => *len,
+            Self::Run(runs) => runs.iter().map(|(_, length)| *length).sum(),
         }
     }
 
-    pub fn is_dense(&self) -> bool {
-        matches!(self, Self::Dense { .. })
+    pub fn encoding(&self) -> Encoding {
+        match self {
+            Self::Sparse(_) => Encoding::Sparse,
+            Self::Dense { .. } => Encoding::Dense,
+            Self::Run(_) => Encoding::Run,
+        }
     }
 
     pub fn encoded_bytes(&self) -> u64 {
         3 + match self {
             Self::Sparse(bits) => (bits.len() * 2) as u64,
             Self::Dense { .. } => (WORDS * 8) as u64,
+            Self::Run(runs) => 2 + (runs.len() * 4) as u64,
+        }
+    }
+
+    /// The encoding and byte cost that `encode` would produce under `policy`.
+    pub fn encoded_as(&self, policy: EncodingPolicy) -> (Encoding, u64) {
+        match policy {
+            EncodingPolicy::Legacy => match self {
+                // Legacy expands any run container into sparse or dense bytes.
+                Self::Run(_) if usize::from(self.len()) <= SPARSE_MAX => {
+                    (Encoding::Sparse, 3 + u64::from(self.len()) * 2)
+                }
+                Self::Run(_) => (Encoding::Dense, 3 + (WORDS * 8) as u64),
+                _ => (self.encoding(), self.encoded_bytes()),
+            },
+            // A run container is only ever produced by the compact policy, and it is
+            // kept because it was strictly smaller than the canonical alternatives.
+            EncodingPolicy::Compact if matches!(self, Self::Run(_)) => {
+                (Encoding::Run, self.encoded_bytes())
+            }
+            EncodingPolicy::Compact => {
+                let (tag, bytes) = self.compact_plan();
+                (tag, 3 + bytes)
+            }
+        }
+    }
+
+    fn compact_plan(&self) -> (Encoding, u64) {
+        let cardinality = self.len();
+        let runs = self.runs();
+        let run_bytes = 2 + (runs.len() * 4) as u64;
+        let alternative = if usize::from(cardinality) <= SPARSE_MAX {
+            usize::from(cardinality) * 2
+        } else {
+            WORDS * 8
+        };
+        if run_bytes < alternative as u64 {
+            (Encoding::Run, run_bytes)
+        } else if usize::from(cardinality) <= SPARSE_MAX {
+            (Encoding::Sparse, (usize::from(cardinality) * 2) as u64)
+        } else {
+            (Encoding::Dense, (WORDS * 8) as u64)
         }
     }
 
@@ -63,6 +109,7 @@ impl Container {
                 let (index, mask) = word_location(bit);
                 words[index] & mask != 0
             }
+            Self::Run(runs) => run_contains(runs, bit),
         }
     }
 
@@ -84,6 +131,15 @@ impl Container {
                 }
                 words[index] |= mask;
                 *len += 1;
+            }
+            Self::Run(_) => {
+                let mut words = self.words();
+                let (index, mask) = word_location(bit);
+                if words[index] & mask != 0 {
+                    return false;
+                }
+                words[index] |= mask;
+                *self = Self::from_words(words);
             }
         }
         true
@@ -108,6 +164,15 @@ impl Container {
                     *self = Self::Sparse(DensePositions::new(words).collect());
                 }
             }
+            Self::Run(_) => {
+                let mut words = self.words();
+                let (index, mask) = word_location(bit);
+                if words[index] & mask == 0 {
+                    return false;
+                }
+                words[index] &= !mask;
+                *self = Self::from_words(words);
+            }
         }
         true
     }
@@ -116,92 +181,28 @@ impl Container {
         match self {
             Self::Sparse(bits) => Positions::Sparse(bits.iter().copied()),
             Self::Dense { words, .. } => Positions::Dense(DensePositions::new(words)),
+            Self::Run(runs) => Positions::Run(RunPositions::new(runs)),
         }
     }
 
     pub fn union(&self, other: &Self) -> Self {
-        match (self, other) {
-            (Self::Sparse(lhs), Self::Sparse(rhs)) => {
-                let mut merged = Vec::with_capacity(lhs.len() + rhs.len());
-                let (mut left, mut right) = (lhs.iter().peekable(), rhs.iter().peekable());
-                while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
-                    match a.cmp(b) {
-                        std::cmp::Ordering::Less => merged.extend(left.next().copied()),
-                        std::cmp::Ordering::Greater => merged.extend(right.next().copied()),
-                        std::cmp::Ordering::Equal => {
-                            merged.extend(left.next().copied());
-                            right.next();
-                        }
-                    }
-                }
-                merged.extend(left.copied());
-                merged.extend(right.copied());
-                if merged.len() <= SPARSE_MAX {
-                    Self::Sparse(merged)
-                } else {
-                    Self::from_words(Self::words_for(&merged))
-                }
-            }
-            (Self::Dense { words, .. }, Self::Sparse(bits))
-            | (Self::Sparse(bits), Self::Dense { words, .. }) => {
-                let mut merged = **words;
-                for bit in bits {
-                    let (index, mask) = word_location(*bit);
-                    merged[index] |= mask;
-                }
-                Self::from_words(merged)
-            }
-            (Self::Dense { words: lhs, .. }, Self::Dense { words: rhs, .. }) => {
-                Self::from_words(std::array::from_fn(|index| lhs[index] | rhs[index]))
-            }
-        }
+        let (left, right) = (self.words(), other.words());
+        Self::from_words(std::array::from_fn(|index| left[index] | right[index]))
     }
 
     pub fn intersection(&self, other: &Self) -> Self {
-        match (self, other) {
-            (Self::Sparse(bits), right) | (right, Self::Sparse(bits)) => Self::Sparse(
-                bits.iter()
-                    .copied()
-                    .filter(|bit| right.contains(*bit))
-                    .collect(),
-            ),
-            (Self::Dense { words: lhs, .. }, Self::Dense { words: rhs, .. }) => {
-                Self::from_words(std::array::from_fn(|index| lhs[index] & rhs[index]))
-            }
-        }
+        let (left, right) = (self.words(), other.words());
+        Self::from_words(std::array::from_fn(|index| left[index] & right[index]))
     }
 
     pub fn difference(&self, other: &Self) -> Self {
-        match (self, other) {
-            (Self::Sparse(bits), right) => Self::Sparse(
-                bits.iter()
-                    .copied()
-                    .filter(|bit| !right.contains(*bit))
-                    .collect(),
-            ),
-            (Self::Dense { words, .. }, Self::Sparse(bits)) => {
-                let mut remaining = **words;
-                for bit in bits {
-                    let (index, mask) = word_location(*bit);
-                    remaining[index] &= !mask;
-                }
-                Self::from_words(remaining)
-            }
-            (Self::Dense { words: lhs, .. }, Self::Dense { words: rhs, .. }) => {
-                Self::from_words(std::array::from_fn(|index| lhs[index] & !rhs[index]))
-            }
-        }
+        let (left, right) = (self.words(), other.words());
+        Self::from_words(std::array::from_fn(|index| left[index] & !right[index]))
     }
 
     pub fn intersects(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Sparse(bits), right) | (right, Self::Sparse(bits)) => {
-                bits.iter().any(|bit| right.contains(*bit))
-            }
-            (Self::Dense { words: lhs, .. }, Self::Dense { words: rhs, .. }) => {
-                lhs.iter().zip(rhs.iter()).any(|(a, b)| a & b != 0)
-            }
-        }
+        let (left, right) = (self.words(), other.words());
+        left.iter().zip(right.iter()).any(|(a, b)| a & b != 0)
     }
 
     fn from_words(words: Words) -> Self {
@@ -228,17 +229,111 @@ impl Container {
         words
     }
 
-    pub fn encode(&self, output: &mut Encoder) {
-        output.u8(u8::from(self.is_dense()));
-        output.u16(self.len());
+    fn words(&self) -> Words {
+        match self {
+            Self::Sparse(bits) => Self::words_for(bits),
+            Self::Dense { words, .. } => **words,
+            Self::Run(runs) => {
+                let mut words = [0; WORDS];
+                for (start, length) in runs {
+                    fill_run(&mut words, *start, *length);
+                }
+                words
+            }
+        }
+    }
+
+    /// The canonical, ascending, max-length run decomposition of the container.
+    fn runs(&self) -> Vec<Run> {
+        let mut runs = Vec::new();
+        let mut positions = self.positions();
+        let Some(first) = positions.next() else {
+            return runs;
+        };
+        let (mut start, mut previous) = (first, first);
+        for position in positions {
+            if position == previous + 1 {
+                previous = position;
+            } else {
+                runs.push((start, previous - start + 1));
+                start = position;
+                previous = position;
+            }
+        }
+        runs.push((start, previous - start + 1));
+        runs
+    }
+
+    pub fn encode(&self, output: &mut Encoder, policy: EncodingPolicy) {
+        match policy {
+            EncodingPolicy::Legacy => self.encode_legacy(output),
+            EncodingPolicy::Compact => self.encode_compact(output),
+        }
+    }
+
+    /// Writes the original v1 representation. Run containers are expanded so that
+    /// artifacts written by this policy stay byte-compatible with older readers.
+    fn encode_legacy(&self, output: &mut Encoder) {
         match self {
             Self::Sparse(bits) => {
+                output.u8(0);
+                output.u16(bits.len() as u16);
                 for bit in bits {
                     output.u16(*bit);
                 }
             }
-            Self::Dense { words, .. } => {
+            Self::Dense { words, len } => {
+                output.u8(1);
+                output.u16(*len);
                 for word in words.iter() {
+                    output.u64(*word);
+                }
+            }
+            Self::Run(_) => {
+                let len = self.len();
+                if usize::from(len) <= SPARSE_MAX {
+                    output.u8(0);
+                    output.u16(len);
+                    for position in self.positions() {
+                        output.u16(position);
+                    }
+                } else {
+                    output.u8(1);
+                    output.u16(len);
+                    for word in self.words().iter() {
+                        output.u64(*word);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Chooses the smallest canonical container, including run encoding for long
+    /// contiguous intervals. This is the format produced by index migration.
+    fn encode_compact(&self, output: &mut Encoder) {
+        let cardinality = self.len();
+        match self.compact_plan() {
+            (Encoding::Run, _) => {
+                let runs = self.runs();
+                output.u8(2);
+                output.u16(cardinality);
+                output.u16(runs.len() as u16);
+                for (start, length) in runs {
+                    output.u16(start);
+                    output.u16(length);
+                }
+            }
+            (Encoding::Sparse, _) => {
+                output.u8(0);
+                output.u16(cardinality);
+                for position in self.positions() {
+                    output.u16(position);
+                }
+            }
+            (Encoding::Dense, _) => {
+                output.u8(1);
+                output.u16(cardinality);
+                for word in self.words().iter() {
                     output.u64(*word);
                 }
             }
@@ -281,8 +376,70 @@ impl Container {
                     len,
                 })
             }
+            2 => {
+                let max_runs = usize::from(valid_end).div_ceil(2);
+                let count = usize::from(input.u16()?);
+                if count == 0 || count > max_runs {
+                    return Err(input.error("invalid run count"));
+                }
+                let mut runs = Vec::with_capacity(count);
+                let mut total = 0u32;
+                let mut previous_end = 0u16;
+                for index in 0..count {
+                    let start = input.u16()?;
+                    let length = input.u16()?;
+                    if length == 0 {
+                        return Err(input.error("empty run interval"));
+                    }
+                    let end = u32::from(start) + u32::from(length);
+                    if end > u32::from(valid_end) {
+                        return Err(input.error("run tail includes padding positions"));
+                    }
+                    if index > 0 && start <= previous_end {
+                        return Err(input.error("unordered, overlapping or adjacent runs"));
+                    }
+                    runs.push((start, length));
+                    total += u32::from(length);
+                    previous_end = end as u16;
+                }
+                if total != u32::from(len) {
+                    return Err(input.error("run cardinality does not match payload"));
+                }
+                let alternative = if usize::from(len) <= SPARSE_MAX {
+                    usize::from(len) * 2
+                } else {
+                    WORDS * 8
+                };
+                if 2 + runs.len() * 4 >= alternative {
+                    return Err(input.error("noncanonical run container"));
+                }
+                Ok(Self::Run(runs))
+            }
             _ => Err(input.error("unknown or noncanonical container tag")),
         }
+    }
+}
+
+fn run_contains(runs: &[Run], bit: u16) -> bool {
+    match runs.binary_search_by(|(start, _)| start.cmp(&bit)) {
+        Ok(_) => true,
+        Err(0) => false,
+        Err(index) => {
+            let (start, length) = runs[index - 1];
+            u32::from(bit) < u32::from(start) + u32::from(length)
+        }
+    }
+}
+
+fn fill_run(words: &mut Words, start: u16, length: u16) {
+    let end = usize::from(start) + usize::from(length);
+    let mut bit = usize::from(start);
+    while bit < end {
+        let index = bit / WORD_BITS;
+        let offset = bit % WORD_BITS;
+        let take = (WORD_BITS - offset).min(end - bit);
+        words[index] |= low_bits(take as u16) << offset;
+        bit += take;
     }
 }
 
@@ -302,6 +459,7 @@ fn low_bits(count: u16) -> u64 {
 pub(super) enum Positions<'a> {
     Sparse(std::iter::Copied<std::slice::Iter<'a, u16>>),
     Dense(DensePositions<'a>),
+    Run(RunPositions<'a>),
 }
 
 impl Iterator for Positions<'_> {
@@ -311,6 +469,7 @@ impl Iterator for Positions<'_> {
         match self {
             Self::Sparse(iter) => iter.next(),
             Self::Dense(iter) => iter.next(),
+            Self::Run(iter) => iter.next(),
         }
     }
 }
@@ -345,5 +504,149 @@ impl Iterator for DensePositions<'_> {
         let offset = self.pending.trailing_zeros() as usize;
         self.pending &= self.pending - 1;
         Some((self.word_index * WORD_BITS + offset) as u16)
+    }
+}
+
+pub(super) struct RunPositions<'a> {
+    runs: std::slice::Iter<'a, Run>,
+    next_start: u16,
+    remaining: u16,
+}
+
+impl<'a> RunPositions<'a> {
+    fn new(runs: &'a [Run]) -> Self {
+        Self {
+            runs: runs.iter(),
+            next_start: 0,
+            remaining: 0,
+        }
+    }
+}
+
+impl Iterator for RunPositions<'_> {
+    type Item = u16;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.remaining > 0 {
+                let position = self.next_start;
+                self.next_start += 1;
+                self.remaining -= 1;
+                return Some(position);
+            }
+            let (start, length) = *self.runs.next()?;
+            self.next_start = start;
+            self.remaining = length;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode(container: &Container, policy: EncodingPolicy) -> Vec<u8> {
+        let mut output = Encoder::default();
+        container.encode(&mut output, policy);
+        output.bytes()
+    }
+
+    fn decode(bytes: &[u8], valid_end: u16) -> Result<Container> {
+        let mut input = Decoder::new(bytes, "container");
+        let container = Container::decode(&mut input, valid_end)?;
+        input.finish()?;
+        Ok(container)
+    }
+
+    #[test]
+    fn compact_encoding_uses_runs_for_contiguous_intervals() {
+        let full = Container::range(0, BLOCK_BITS as u16);
+        let bytes = encode(&full, EncodingPolicy::Compact);
+        assert_eq!(bytes[0], 2);
+        let decoded = decode(&bytes, BLOCK_BITS as u16).unwrap();
+        assert_eq!(decoded.encoding(), Encoding::Run);
+        assert_eq!(decoded.len(), BLOCK_BITS as u16);
+        assert_eq!(
+            decoded.positions().collect::<Vec<_>>(),
+            (0..BLOCK_BITS as u16).collect::<Vec<_>>()
+        );
+
+        let tail = Container::range(0, 37);
+        assert_eq!(encode(&tail, EncodingPolicy::Compact)[0], 2);
+        assert_eq!(tail.encoding(), Encoding::Sparse);
+        assert_eq!(encode(&tail, EncodingPolicy::Legacy)[0], 0);
+    }
+
+    #[test]
+    fn decoding_rejects_malformed_run_payloads() {
+        let mut valid = Encoder::default();
+        valid.u8(2);
+        valid.u16(6);
+        valid.u16(1);
+        valid.u16(4);
+        valid.u16(6);
+        let valid = valid.bytes();
+        assert_eq!(decode(&valid, 64).unwrap().len(), 6);
+
+        let mut padding = Encoder::default();
+        padding.u8(2);
+        padding.u16(10);
+        padding.u16(1);
+        padding.u16(60);
+        padding.u16(10);
+        assert!(decode(&padding.bytes(), 1).is_err());
+
+        let mut adjacent = Encoder::default();
+        adjacent.u8(2);
+        adjacent.u16(10);
+        adjacent.u16(2);
+        adjacent.u16(1);
+        adjacent.u16(4);
+        adjacent.u16(5);
+        adjacent.u16(5);
+        assert!(decode(&adjacent.bytes(), 64).is_err());
+
+        let mut miscount = Encoder::default();
+        miscount.u8(2);
+        miscount.u16(11);
+        miscount.u16(1);
+        miscount.u16(1);
+        miscount.u16(9);
+        assert!(decode(&miscount.bytes(), 64).is_err());
+    }
+
+    #[test]
+    fn compact_and_legacy_agree_on_every_set_position() {
+        let layouts: Vec<Vec<u16>> = vec![
+            vec![0, 1, 2, 3, 500, 501, 900],
+            vec![7],
+            (0..BLOCK_BITS as u16).collect(),
+            (0..BLOCK_BITS as u16).filter(|bit| bit % 3 != 0).collect(),
+            (0..BLOCK_BITS as u16).rev().take(300).collect(),
+        ];
+        for positions in layouts {
+            let mut bits = positions.clone();
+            bits.sort_unstable();
+            let mut container = Container::empty();
+            for bit in &bits {
+                assert!(container.insert(*bit));
+            }
+            let legacy = decode(
+                &encode(&container, EncodingPolicy::Legacy),
+                BLOCK_BITS as u16,
+            )
+            .unwrap();
+            let compact = decode(
+                &encode(&container, EncodingPolicy::Compact),
+                BLOCK_BITS as u16,
+            )
+            .unwrap();
+            assert_eq!(legacy.positions().collect::<Vec<_>>(), bits);
+            assert_eq!(compact.positions().collect::<Vec<_>>(), bits);
+            assert_eq!(legacy.len(), compact.len());
+            for bit in 0..BLOCK_BITS as u16 {
+                assert_eq!(legacy.contains(bit), compact.contains(bit));
+            }
+        }
     }
 }

@@ -1,4 +1,4 @@
-use super::{Bitmap, BitmapStats};
+use super::{Bitmap, BitmapStats, EncodingPolicy};
 use crate::segments::{Cell, ColumnData, Kind};
 use crate::wire::{Decoder, Encoder};
 use crate::{Error, Result};
@@ -73,6 +73,14 @@ impl ColumnIndex {
         stats
     }
 
+    pub fn stats_as(&self, policy: EncodingPolicy) -> BitmapStats {
+        let mut stats = self.nulls.stats_as(policy);
+        for bitmap in self.entries.values() {
+            stats.accumulate(bitmap.stats_as(policy));
+        }
+        stats
+    }
+
     pub fn verify(&self, column: &ColumnData, live: &Bitmap) -> Result<()> {
         let mut covered = self.nulls.clone();
         for position in self.nulls.positions() {
@@ -97,15 +105,15 @@ impl ColumnIndex {
         Ok(())
     }
 
-    pub fn encode(&self, output: &mut Encoder) -> Result<()> {
-        self.nulls.encode(output)?;
+    pub fn encode(&self, output: &mut Encoder, policy: EncodingPolicy) -> Result<()> {
+        self.nulls.encode(output, policy)?;
         output.count(self.entries.len())?;
         for (key, bitmap) in &self.entries {
             match key {
                 Key::Integer(value) => output.i32(*value),
                 Key::Text(code) => output.u32(*code),
             }
-            bitmap.encode(output)?;
+            bitmap.encode(output, policy)?;
         }
         Ok(())
     }

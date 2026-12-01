@@ -1,5 +1,5 @@
 use super::{Engine, Manifest, State};
-use crate::bitmap::{Bitmap, ColumnIndex};
+use crate::bitmap::{Bitmap, ColumnIndex, EncodingPolicy};
 use crate::maintenance::{
     self, DeleteReport, FileRole, ReclaimableFile, RewriteReport, SweepPlan, SweepReport,
 };
@@ -160,6 +160,7 @@ impl Engine {
                 reference,
                 data,
                 &posting,
+                EncodingPolicy::Legacy,
             )?;
         }
         manifest.next_row = files.end();
@@ -200,6 +201,7 @@ impl Engine {
             reference,
             data,
             &index,
+            EncodingPolicy::Legacy,
         )?;
         manifest.segments[offset].index = Some(reference);
         self.publish(&mut state, manifest, fault)?;

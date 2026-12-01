@@ -404,7 +404,7 @@ fn write_verification(output: &mut impl Write, report: Verification) -> io::Resu
 fn write_layout(output: &mut impl Write, segment: SegmentLayout) -> io::Result<()> {
     write!(
         output,
-        "segment={} first_row={} data_generation={} live_generation={} rows={} live={} live_sparse={} live_dense={}",
+        "segment={} first_row={} data_generation={} live_generation={} rows={} live={} live_sparse={} live_dense={} live_run={}",
         segment.segment,
         segment.first_row,
         segment.data_generation,
@@ -412,7 +412,8 @@ fn write_layout(output: &mut impl Write, segment: SegmentLayout) -> io::Result<(
         segment.physical_rows,
         segment.live.cardinality,
         segment.live.sparse_blocks,
-        segment.live.dense_blocks
+        segment.live.dense_blocks,
+        segment.live.run_blocks
     )?;
     if let (Some(generation), Some(column), Some(index)) = (
         segment.index_generation,
@@ -421,8 +422,12 @@ fn write_layout(output: &mut impl Write, segment: SegmentLayout) -> io::Result<(
     ) {
         write!(
             output,
-            " index_generation={generation} index_column={column} index_bits={} index_sparse={} index_dense={} index_bytes={}",
-            index.cardinality, index.sparse_blocks, index.dense_blocks, segment.index_bytes
+            " index_generation={generation} index_column={column} index_bits={} index_sparse={} index_dense={} index_run={} index_bytes={}",
+            index.cardinality,
+            index.sparse_blocks,
+            index.dense_blocks,
+            index.run_blocks,
+            segment.index_bytes
         )?;
     }
     writeln!(output)
@@ -442,6 +447,7 @@ fn write_posting(output: &mut impl Write, layout: PostingLayout) -> io::Result<(
         let encoding = match block.encoding {
             bitgranary::bitmap::Encoding::Sparse => "sparse",
             bitgranary::bitmap::Encoding::Dense => "dense",
+            bitgranary::bitmap::Encoding::Run => "run",
         };
         writeln!(
             output,
@@ -507,13 +513,14 @@ fn write_sweep_plan(output: &mut impl Write, plan: SweepPlan) -> io::Result<()> 
 fn write_rewrite(output: &mut impl Write, report: RewriteReport) -> io::Result<()> {
     writeln!(
         output,
-        "generation={} segment={} prior_index_bytes={} index_bytes={} index_bits={} sparse={} dense={}",
+        "generation={} segment={} prior_index_bytes={} index_bytes={} index_bits={} sparse={} dense={} run={}",
         report.generation,
         report.segment,
         report.previous_bytes,
         report.artifact_bytes,
         report.layout.cardinality,
         report.layout.sparse_blocks,
-        report.layout.dense_blocks
+        report.layout.dense_blocks,
+        report.layout.run_blocks
     )
 }

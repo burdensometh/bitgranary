@@ -1,5 +1,5 @@
 //! Logical deletion, index layout inspection, compaction and reclamation.
-use crate::bitmap::{Bitmap, BitmapStats, BlockLayout, Key};
+use crate::bitmap::{Bitmap, BitmapStats, BlockLayout, EncodingPolicy, Key};
 use crate::segments::{IndexFile, IndexFileRef, LiveFile, SegmentFiles, read_segment};
 use crate::{Error, Generation, Result, RowId, Schema, Snapshot, Value};
 use std::fs;
@@ -205,13 +205,14 @@ pub(crate) fn rewrite_index(
         reference,
         column,
         &compacted,
+        EncodingPolicy::Compact,
     )?;
     let report = RewriteReport {
         generation,
         segment: files.id,
         previous_bytes,
         artifact_bytes,
-        layout: compacted.stats(),
+        layout: compacted.stats_as(EncodingPolicy::Compact),
     };
     Ok((reference, report))
 }

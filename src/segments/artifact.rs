@@ -1,5 +1,5 @@
 use super::{ColumnData, ColumnPage, Schema};
-use crate::bitmap::{Bitmap, ColumnIndex};
+use crate::bitmap::{Bitmap, ColumnIndex, EncodingPolicy};
 use crate::wire::{Encoder, frame, read, unframe, write_new};
 use crate::{Error, Generation, Result, RowId};
 use std::path::{Path, PathBuf};
@@ -103,7 +103,7 @@ impl LiveFile {
         let mut output = Encoder::default();
         output.u64(id);
         output.u64(generation);
-        live.encode(&mut output)?;
+        live.encode(&mut output, EncodingPolicy::Legacy)?;
         let bytes = frame(LIVE, output)?;
         write_new(path, &bytes)?;
         Ok(bytes.len() as u64)
@@ -146,13 +146,14 @@ impl IndexFile {
         reference: IndexFileRef,
         column: &ColumnData,
         index: &ColumnIndex,
+        policy: EncodingPolicy,
     ) -> Result<u64> {
         let mut output = Encoder::default();
         output.u64(id);
         output.u64(reference.generation);
         output.u16(reference.column as u16);
         output.u8(column.kind().tag());
-        index.encode(&mut output)?;
+        index.encode(&mut output, policy)?;
         let bytes = frame(INDEX, output)?;
         write_new(path, &bytes)?;
         Ok(bytes.len() as u64)
