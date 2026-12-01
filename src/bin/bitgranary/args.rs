@@ -64,6 +64,10 @@ pub(super) enum Command {
     SweepPlan {
         keep: usize,
     },
+    Cache {
+        bytes: Option<usize>,
+        clear: bool,
+    },
 }
 
 #[derive(Clone, Copy, Default)]
@@ -217,6 +221,20 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<Command> {
             Command::SweepPlan {
                 keep: options.keep.unwrap_or(1),
             }
+        }
+        "cache" => {
+            let mut bytes = None;
+            let mut clear = false;
+            while let Some(option) = input.option()? {
+                match option.as_str() {
+                    "--bytes" if bytes.is_none() => bytes = Some(input.value("cache bytes")?),
+                    "--clear" if !clear => clear = true,
+                    _ => {
+                        return Err(invalid(format!("unexpected or repeated option {option:?}")));
+                    }
+                }
+            }
+            Command::Cache { bytes, clear }
         }
         _ => return Err(invalid(format!("unknown command {name:?}"))),
     };

@@ -1,7 +1,7 @@
 use super::expression::{Prepared, Test};
 use super::{Expr, Truth};
 use crate::bitmap::{Bitmap, ColumnIndex, Key};
-use crate::segments::{Cell, ColumnData, IndexFile, LiveFile, read_segment};
+use crate::segments::{Cell, ColumnData};
 use crate::{Error, Generation, Result, RowId, Snapshot};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,6 +37,12 @@ pub struct QueryMetrics {
     pub dictionary_entries_examined: u64,
     pub row_evaluations: u64,
     pub result_ids_enumerated: u64,
+    /// Segment pages served from the shared cache instead of being re-read.
+    pub segment_cache_hits: u64,
+    /// Live masks served from the shared cache instead of being re-read.
+    pub live_cache_hits: u64,
+    /// Column indexes served from the shared cache instead of being re-read.
+    pub index_cache_hits: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -167,18 +173,25 @@ fn run(view: &Snapshot, expr: &Expr, mode: Mode, capture_truth: bool) -> Result<
                 files.id
             )));
         }
-        let (page, data_bytes) = read_segment(root, files, schema)?;
-        let (live, live_bytes) = LiveFile::read(root, files)?;
+        let (page, data_bytes, data_hit) = view.cache().page(root, files, schema)?;
+        let (live, live_bytes, live_hit) = view.cache().live(root, files)?;
         execution.metrics.segments_read += 1;
+        // Cache hits contribute no bytes and no decode work to the metrics.
         execution.metrics.data_bytes += data_bytes;
         execution.metrics.live_bytes += live_bytes;
+        execution.metrics.segment_cache_hits += u64::from(data_hit);
+        execution.metrics.live_cache_hits += u64::from(live_hit);
         let truth = match reference {
             Some(reference) => {
-                let (index, index_bytes) =
-                    IndexFile::read(root, files, reference, &page.columns[reference.column])?;
+                let (index, index_bytes, index_hit) =
+                    view.cache()
+                        .index(root, files, reference, &page.columns[reference.column])?;
                 execution.metrics.index_reads += 1;
                 execution.metrics.index_bytes += index_bytes;
-                execution.metrics.index_blocks_decoded += index.stats().blocks();
+                execution.metrics.index_cache_hits += u64::from(index_hit);
+                if !index_hit {
+                    execution.metrics.index_blocks_decoded += index.stats().blocks();
+                }
                 let mut evaluator = BitmapEvaluation {
                     columns: &page.columns,
                     live: &live,

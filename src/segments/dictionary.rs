@@ -1,4 +1,4 @@
-use super::{ColumnData, Kind, LiveFile, read_segment};
+use super::{ColumnData, Kind};
 use crate::{Error, Generation, Result, Snapshot};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,8 +29,8 @@ impl Snapshot {
             ));
         }
         let (_, files) = self.manifest().segment(segment)?;
-        let (page, _) = read_segment(self.artifacts(), files, self.schema())?;
-        let (live, _) = LiveFile::read(self.artifacts(), files)?;
+        let page = self.cached_page(files)?;
+        let live = self.cached_live(files)?;
         let data = &page.columns[column_index];
         let ColumnData::Text { dictionary, .. } = data else {
             return Err(Error::corrupt("text dictionary differs from schema"));

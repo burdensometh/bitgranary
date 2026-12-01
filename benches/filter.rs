@@ -50,22 +50,28 @@ fn main() {
     let (scan_time, scan) = median(&view, &expr, Mode::Scan);
     assert_eq!(indexed.ids, scan.ids);
     assert_eq!(indexed.counts, scan.counts);
+    let stats = db.cache_stats();
     println!(
-        "rows={} matched={} unknown={} iterations={ITERATIONS}",
+        "rows={} matched={} unknown={} iterations={ITERATIONS} cache_hits={} cache_evictions={}",
         ROWS * 3,
         indexed.ids.len(),
-        indexed.counts.unknown
+        indexed.counts.unknown,
+        stats.hits,
+        stats.evictions,
     );
     for (name, duration, result) in [
         ("indexed", indexed_time, indexed),
         ("scan", scan_time, scan),
     ] {
         println!(
-            "{name} median_us={} row_evaluations={} index_blocks={} index_bytes={} dictionary_entries={} ids_enumerated={}",
+            "{name} median_us={} row_evaluations={} index_blocks={} index_bytes={} cache_hits={} dictionary_entries={} ids_enumerated={}",
             duration.as_micros(),
             result.metrics.row_evaluations,
             result.metrics.index_blocks_decoded,
             result.metrics.index_bytes,
+            result.metrics.segment_cache_hits
+                + result.metrics.live_cache_hits
+                + result.metrics.index_cache_hits,
             result.metrics.dictionary_entries_examined,
             result.metrics.result_ids_enumerated,
         );

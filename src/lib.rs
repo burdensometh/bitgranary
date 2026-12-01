@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bitmap;
+pub mod cache;
 pub mod catalog;
 pub mod cursor;
 pub mod maintenance;
@@ -13,6 +14,7 @@ mod wire;
 use std::fmt;
 use std::io;
 
+pub use cache::{CacheConfig, CacheStats, DEFAULT_CACHE_BYTES};
 pub use catalog::{Engine, Fault, Snapshot};
 pub use cursor::{Cursor, CursorPage, ResumeToken};
 pub use predicate::{Bound, Comparison, Expr, Mode, QueryResult, Truth};

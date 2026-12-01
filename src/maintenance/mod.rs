@@ -95,10 +95,13 @@ impl Snapshot {
                 "posting value type differs from indexed column",
             ));
         }
-        let (page, _) = read_segment(self.artifacts(), files, self.schema())?;
-        let (live, _) = LiveFile::read(self.artifacts(), files)?;
+        let page = self.cached_page(files)?;
+        let live = self.cached_live(files)?;
         let data = &page.columns[reference.column];
-        let (index, _) = IndexFile::read(self.artifacts(), files, reference, data)?;
+        let index = self
+            .cache()
+            .index(self.artifacts(), files, reference, data)?
+            .0;
         let posting = match value {
             Value::Null => Some(&index.nulls),
             Value::Integer(value) => index.entries.get(&Key::Integer(*value)),
@@ -132,7 +135,7 @@ impl Snapshot {
     pub fn layout(&self) -> Result<Vec<SegmentLayout>> {
         let mut layout = Vec::new();
         for files in &self.manifest().segments {
-            let (live, _) = LiveFile::read(self.artifacts(), files)?;
+            let live = self.cached_live(files)?;
             let mut entry = SegmentLayout {
                 segment: files.id,
                 first_row: files.first_row,
@@ -146,13 +149,16 @@ impl Snapshot {
                 index_bytes: 0,
             };
             if let Some(reference) = files.index {
-                let (page, _) = read_segment(self.artifacts(), files, self.schema())?;
-                let (index, bytes) = IndexFile::read(
-                    self.artifacts(),
-                    files,
-                    reference,
-                    &page.columns[reference.column],
-                )?;
+                let page = self.cached_page(files)?;
+                let (index, bytes) = {
+                    let (index, bytes, _) = self.cache().index(
+                        self.artifacts(),
+                        files,
+                        reference,
+                        &page.columns[reference.column],
+                    )?;
+                    (index, bytes)
+                };
                 entry.index_generation = Some(reference.generation);
                 entry.index_column =
                     Some(self.schema().columns()[reference.column].name().to_owned());

@@ -35,9 +35,12 @@ Commands:
   rewrite <seg>             Recompress the segment's index
   sweep [--keep <n>]        Reclaim files unreachable from retained generations
   sweep-plan [--keep <n>]   Inspect currently reclaimable files and sizes
+  cache [--bytes <n>]       Inspect or resize the shared artifact cache; --clear empties it
 
 Read options: --generation <n>, --mode auto|scan|index (query, explain, cursor)
-Write fault controls: --interrupt <point> (return 75), --stop <point> (exit 86)";
+Write fault controls: --interrupt <point> (return 75), --stop <point> (exit 86)
+Cache: --cache-bytes <n> before the database path bounds shared artifact bytes
+       (default BITGRANARY_CACHE_BYTES or 67108864); see the cache command";
 
 fn main() -> ExitCode {
     let stderr = io::stderr();
@@ -46,7 +49,7 @@ fn main() -> ExitCode {
         println!("{HELP}");
         return ExitCode::SUCCESS;
     }
-    let (root, command) = match parse(argv) {
+    let (root, command, cache_bytes) = match parse(argv) {
         Ok(arguments) => arguments,
         Err(err) => {
             eprintln!("{err}");
@@ -56,7 +59,7 @@ fn main() -> ExitCode {
     };
     let stdout = io::stdout();
     let mut output = io::BufWriter::new(stdout.lock());
-    let result = execute(&root, command, &mut output).and_then(|()| {
+    let result = execute(&root, command, cache_bytes, &mut output).and_then(|()| {
         output.flush()?;
         Ok(())
     });
@@ -71,19 +74,51 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn parse(mut arguments: Vec<OsString>) -> Result<(PathBuf, Command)> {
+fn parse(mut arguments: Vec<OsString>) -> Result<(PathBuf, Command, Option<usize>)> {
+    // An optional leading `--cache-bytes <n>` configures the shared cache for
+    // this process before the database is opened.
+    let mut cache_bytes = None;
+    if arguments
+        .first()
+        .is_some_and(|word| word == "--cache-bytes")
+    {
+        if arguments.len() < 2 {
+            return Err(args::invalid("missing cache byte capacity"));
+        }
+        let text = arguments.remove(1);
+        let text = text
+            .into_string()
+            .map_err(|_| args::invalid("cache byte capacity must be ASCII"))?;
+        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(args::invalid("invalid cache byte capacity"));
+        }
+        cache_bytes = Some(
+            text.parse()
+                .map_err(|_| args::invalid("cache byte capacity overflows"))?,
+        );
+        arguments.remove(0);
+    }
     if arguments.len() < 2 {
         return Err(args::invalid("database path and command are required"));
     }
     let remainder = arguments.split_off(1);
     let root = PathBuf::from(arguments.pop().expect("length checked"));
     let command = args::parse(remainder)?;
-    Ok((root, command))
+    Ok((root, command, cache_bytes))
 }
 
-fn execute(path: &Path, command: Command, output: &mut impl Write) -> Result<()> {
+fn execute(
+    path: &Path,
+    command: Command,
+    cache_bytes: Option<usize>,
+    output: &mut impl Write,
+) -> Result<()> {
+    let config = match cache_bytes {
+        Some(bytes) => bitgranary::CacheConfig::new(bytes),
+        None => bitgranary::CacheConfig::from_env(),
+    };
     if let Command::Init(columns) = command {
-        let engine = Engine::create(path, Schema::new(columns)?)?;
+        let engine = Engine::create_with_cache(path, Schema::new(columns)?, config)?;
         writeln!(
             output,
             "generation={} format=v1",
@@ -91,7 +126,7 @@ fn execute(path: &Path, command: Command, output: &mut impl Write) -> Result<()>
         )?;
         return Ok(());
     }
-    let engine = Engine::open(path)?;
+    let engine = Engine::open_with_cache(path, config)?;
     match command {
         Command::Init(_) => unreachable!("init handled before opening"),
         Command::Append {
@@ -310,6 +345,15 @@ fn execute(path: &Path, command: Command, output: &mut impl Write) -> Result<()>
         Command::SweepPlan { keep } => {
             write_sweep_plan(output, engine.preview_sweep(keep)?)?;
         }
+        Command::Cache { bytes, clear } => {
+            if let Some(bytes) = bytes {
+                engine.set_cache_capacity(bytes);
+            }
+            if clear {
+                engine.clear_cache();
+            }
+            write_cache_stats(output, engine.cache_stats())?;
+        }
     }
     Ok(())
 }
@@ -350,7 +394,7 @@ fn write_ids(output: &mut impl Write, ids: &[u64]) -> io::Result<()> {
 fn write_metrics(output: &mut impl Write, metrics: QueryMetrics) -> io::Result<()> {
     writeln!(
         output,
-        "segments={} data_bytes={} live_bytes={} index_bytes={} index_reads={} index_blocks={} dictionary_entries={} row_evaluations={} ids_enumerated={}",
+        "segments={} data_bytes={} live_bytes={} index_bytes={} index_reads={} index_blocks={} dictionary_entries={} row_evaluations={} ids_enumerated={} cache_hits={}",
         metrics.segments_read,
         metrics.data_bytes,
         metrics.live_bytes,
@@ -359,7 +403,8 @@ fn write_metrics(output: &mut impl Write, metrics: QueryMetrics) -> io::Result<(
         metrics.index_blocks_decoded,
         metrics.dictionary_entries_examined,
         metrics.row_evaluations,
-        metrics.result_ids_enumerated
+        metrics.result_ids_enumerated,
+        metrics.segment_cache_hits + metrics.live_cache_hits + metrics.index_cache_hits
     )
 }
 
@@ -502,6 +547,19 @@ fn write_sweep_plan(output: &mut impl Write, plan: SweepPlan) -> io::Result<()> 
         )?;
     }
     Ok(())
+}
+
+fn write_cache_stats(output: &mut impl Write, stats: bitgranary::CacheStats) -> io::Result<()> {
+    writeln!(
+        output,
+        "cache_capacity_bytes={} cache_used_bytes={} cache_entries={} cache_hits={} cache_misses={} cache_evictions={}",
+        stats.capacity_bytes,
+        stats.used_bytes,
+        stats.entries,
+        stats.hits,
+        stats.misses,
+        stats.evictions
+    )
 }
 
 fn write_rewrite(output: &mut impl Write, report: RewriteReport) -> io::Result<()> {
