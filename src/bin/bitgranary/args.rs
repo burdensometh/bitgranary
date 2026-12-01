@@ -8,7 +8,7 @@ pub(super) enum Command {
     Init(Vec<Column>),
     Append {
         path: PathBuf,
-        index: Option<String>,
+        indexes: Vec<String>,
         options: WriteOptions,
     },
     Query {
@@ -35,6 +35,7 @@ pub(super) enum Command {
     Posting {
         segment: u64,
         literal: String,
+        column: Option<String>,
         generation: Option<Generation>,
     },
     Dictionary {
@@ -116,7 +117,7 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<Command> {
             let options = input.write_options(true, false, Change::Append)?;
             Command::Append {
                 path,
-                index: options.column,
+                indexes: options.columns,
                 options: options.fault,
             }
         }
@@ -156,10 +157,11 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<Command> {
         "posting" => {
             let segment = input.value("segment ID")?;
             let literal = input.text("SQL literal")?;
-            let (options, _) = input.read_options(false, false)?;
+            let (options, column) = input.posting_options()?;
             Command::Posting {
                 segment,
                 literal,
+                column,
                 generation: options.generation,
             }
         }
@@ -289,7 +291,7 @@ impl Change {
 
 #[derive(Default)]
 struct Tail {
-    column: Option<String>,
+    columns: Vec<String>,
     keep: Option<usize>,
     fault: WriteOptions,
 }
@@ -376,8 +378,8 @@ impl Args {
         let mut tail = Tail::default();
         while let Some(option) = self.option()? {
             match option.as_str() {
-                "--index" if allow_column && tail.column.is_none() => {
-                    tail.column = Some(self.text("indexed column")?)
+                "--index" if allow_column => {
+                    tail.columns.push(self.text("indexed column")?)
                 }
                 "--keep" if allow_keep && tail.keep.is_none() => {
                     tail.keep = Some(self.value("generation retention count")?)
@@ -396,12 +398,33 @@ impl Args {
             }
         }
         if let Some(point) = tail.fault.stop.or(tail.fault.interrupt) {
-            if !change.accepts(point, tail.column.is_some()) {
+            if !change.accepts(point, !tail.columns.is_empty()) {
                 return Err(invalid(format!(
                     "checkpoint {point} does not belong to this operation"
                 )));
             }
         }
         Ok(tail)
+    }
+
+    fn posting_options(mut self) -> Result<(ReadOptions, Option<String>)> {
+        let mut generation = None;
+        let mut column = None;
+        while let Some(option) = self.option()? {
+            match option.as_str() {
+                "--generation" if generation.is_none() => {
+                    generation = Some(self.value("generation")?)
+                }
+                "--column" if column.is_none() => column = Some(self.text("indexed column")?),
+                _ => return Err(invalid(format!("unexpected or repeated option {option:?}"))),
+            }
+        }
+        Ok((
+            ReadOptions {
+                generation,
+                mode: Mode::Auto,
+            },
+            column,
+        ))
     }
 }

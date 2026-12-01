@@ -3,7 +3,7 @@ mod disk;
 mod manifest;
 mod write;
 
-pub use write::{AppendReport, Checkpoint, Fault};
+pub use write::{AppendReport, Checkpoint, Fault, IndexColumns};
 
 use crate::predicate::{self, SegmentPlan, TruthResult};
 use crate::segments::{IndexFile, LiveFile, read_segment};
@@ -179,10 +179,10 @@ impl Snapshot {
             report.live_rows += live.cardinality();
             report.segment_bytes += segment_bytes;
             report.live_bytes += live_bytes;
-            if let Some(reference) = files.index {
+            for reference in &files.indexes {
                 let column = &page.columns[reference.column];
                 let (index, index_bytes) =
-                    IndexFile::read(self.artifacts(), files, reference, column)?;
+                    IndexFile::read(self.artifacts(), files, *reference, column)?;
                 index.verify(column, &live)?;
                 report.indexes += 1;
                 report.index_bytes += index_bytes;

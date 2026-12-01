@@ -86,42 +86,74 @@ pub struct AppendReport {
     pub segment: u64,
     pub first_row: RowId,
     pub row_count: u32,
+    /// Resolved column ordinals that received an index, in ascending order.
+    pub indexed_columns: Vec<usize>,
     pub total_bytes_written: u64,
 }
 
+/// Column names to index in one append. A single name, a slice of names or
+/// `None` are all accepted so one batch can publish several indexes at once.
+pub trait IndexColumns<'a> {
+    /// Collects the requested column names in caller order.
+    fn column_names(self) -> Vec<&'a str>;
+}
+
+impl<'a> IndexColumns<'a> for Option<&'a str> {
+    fn column_names(self) -> Vec<&'a str> {
+        self.into_iter().collect()
+    }
+}
+
+impl<'a> IndexColumns<'a> for &'a [&'a str] {
+    fn column_names(self) -> Vec<&'a str> {
+        self.to_vec()
+    }
+}
+
+impl<'a, const N: usize> IndexColumns<'a> for &'a [&'a str; N] {
+    fn column_names(self) -> Vec<&'a str> {
+        self.to_vec()
+    }
+}
+
 impl Engine {
-    pub fn append(
+    pub fn append<'a>(
         &self,
         rows: Vec<Vec<Value>>,
-        index: Option<&str>,
+        indexes: impl IndexColumns<'a>,
         fault: Fault<'_>,
     ) -> Result<AppendReport> {
-        self.append_with(rows, index, fault)
+        self.append_with(rows, indexes.column_names(), fault)
     }
 
-    pub fn ingest(
+    pub fn ingest<'a>(
         &self,
         input: impl BufRead,
-        index: Option<&str>,
+        indexes: impl IndexColumns<'a>,
         fault: Fault<'_>,
     ) -> Result<AppendReport> {
         let schema = self.snapshot()?.schema().clone();
-        self.append_with(read_rows(input, &schema)?, index, fault)
+        self.append_with(read_rows(input, &schema)?, indexes.column_names(), fault)
     }
 
     fn append_with(
         &self,
         rows: Vec<Vec<Value>>,
-        index: Option<&str>,
+        names: Vec<&str>,
         fault: Fault<'_>,
     ) -> Result<AppendReport> {
         let mut state = self.state()?;
         if state.latest.segments.len() == MAX_SEGMENTS {
             return Err(Error::invalid("database has reached the v1 segment limit"));
         }
-        let column = index
+        let mut columns = names
+            .iter()
             .map(|name| state.latest.schema.resolve(name))
-            .transpose()?;
+            .collect::<Result<Vec<_>>>()?;
+        columns.sort_unstable();
+        if columns.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(Error::invalid("duplicate index column in one append"));
+        }
         let segment_id = match state.latest.segments.last() {
             Some(last) => last
                 .id
@@ -137,27 +169,31 @@ impl Engine {
         )?;
         let mut manifest = next_manifest(&mut state)?;
         let generation = manifest.generation;
-        let reference = column.map(|column| IndexFileRef { column, generation });
+        let references: Vec<_> = columns
+            .iter()
+            .map(|&column| IndexFileRef { column, generation })
+            .collect();
         let files = SegmentFiles {
             id: segment_id,
             first_row: page.first_row,
             count: page.count,
             created: generation,
             live: generation,
-            index: reference,
+            indexes: references.clone(),
         };
         let root = self.storage.artifacts();
         let mut written = write_segment(&root.join(files.row_path()), &page)?;
         let live = Bitmap::full(page.count);
         written += LiveFile::write(&root.join(files.live_path()), files.id, generation, &live)?;
-        if let Some(reference) = reference {
+        for reference in &references {
+            // Every index artifact covers the same logical row interval as the page.
             fault.reach(Checkpoint::BeforeIndex)?;
             let data = &page.columns[reference.column];
             let posting = ColumnIndex::build(data, &live)?;
             written += IndexFile::write(
-                &root.join(files.index_path_for(reference)),
+                &root.join(files.index_path_for(*reference)),
                 files.id,
-                reference,
+                *reference,
                 data,
                 &posting,
             )?;
@@ -170,11 +206,12 @@ impl Engine {
             segment: segment_id,
             first_row: page.first_row,
             row_count: page.count,
+            indexed_columns: columns,
             total_bytes_written: written,
         })
     }
 
-    /// Builds or replaces the optional single v1 index on an existing segment.
+    /// Builds or replaces one v1 index on an existing segment, keeping any others.
     pub fn build_index(
         &self,
         segment: u64,
@@ -201,7 +238,11 @@ impl Engine {
             data,
             &index,
         )?;
-        manifest.segments[offset].index = Some(reference);
+        let indexes = &mut manifest.segments[offset].indexes;
+        match indexes.binary_search_by_key(&column, |reference| reference.column) {
+            Ok(position) => indexes[position] = reference,
+            Err(position) => indexes.insert(position, reference),
+        }
         self.publish(&mut state, manifest, fault)?;
         Ok(RewriteReport {
             generation,
@@ -255,21 +296,24 @@ impl Engine {
         })
     }
 
-    /// Rewrites one segment's indexed postings without changing its row data or live revision.
+    /// Rewrites every index of one segment without changing its row data or live revision.
     pub fn rewrite(&self, segment: u64, fault: Fault<'_>) -> Result<RewriteReport> {
         let mut state = self.state()?;
         let (offset, files) = state.latest.segment(segment)?;
         let files = files.clone();
+        if files.indexes.is_empty() {
+            return Err(Error::invalid("segment has no index to rewrite"));
+        }
         let mut manifest = next_manifest(&mut state)?;
         let generation = manifest.generation;
         fault.reach(Checkpoint::BeforeIndex)?;
-        let (reference, report) = maintenance::rewrite_index(
+        let (references, report) = maintenance::rewrite_indexes(
             self.storage.artifacts(),
             &manifest.schema,
             &files,
             generation,
         )?;
-        manifest.segments[offset].index = Some(reference);
+        manifest.segments[offset].indexes = references;
         self.publish(&mut state, manifest, fault)?;
         Ok(report)
     }

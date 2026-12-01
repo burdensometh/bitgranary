@@ -15,7 +15,9 @@ pub(crate) struct SegmentFiles {
     pub count: u32,
     pub created: Generation,
     pub live: Generation,
-    pub index: Option<IndexFileRef>,
+    /// Ordered by column ordinal. Every entry describes one artifact over the
+    /// same logical row interval as the segment's data page.
+    pub indexes: Vec<IndexFileRef>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +59,19 @@ impl SegmentFiles {
     pub fn paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
         [self.row_path(), self.live_path()]
             .into_iter()
-            .chain(self.index.map(|reference| self.index_path_for(reference)))
+            .chain(
+                self.indexes
+                    .iter()
+                    .map(|reference| self.index_path_for(*reference)),
+            )
+    }
+
+    /// Looks up the index artifact for a column, if that column is indexed.
+    pub fn index_for(&self, column: usize) -> Option<IndexFileRef> {
+        self.indexes
+            .iter()
+            .find(|reference| reference.column == column)
+            .copied()
     }
 
     fn check_page(&self, page: &ColumnPage) -> Result<()> {

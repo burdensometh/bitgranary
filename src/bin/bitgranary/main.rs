@@ -18,7 +18,7 @@ const HELP: &str = "Usage: bitgranary <database> <command> [arguments]
 
 Commands:
   init <name:type>...       Types: int, text, enum=red,blue; use ? for nullable
-  append <file|->           Headerless TSV, optional --index <column>
+  append <file|->           Headerless TSV; repeat --index <column> for several indexes
   query <expression>        Print selected IDs, counts and execution metrics
   classify <expression>     Print live row IDs in all three truth groups
   explain <expression>      Report the per-segment access path
@@ -37,6 +37,7 @@ Commands:
   sweep-plan [--keep <n>]   Inspect currently reclaimable files and sizes
 
 Read options: --generation <n>, --mode auto|scan|index (query, explain, cursor)
+Posting option: --column <name> selects one of several indexes
 Write fault controls: --interrupt <point> (return 75), --stop <point> (exit 86)";
 
 fn main() -> ExitCode {
@@ -96,23 +97,25 @@ fn execute(path: &Path, command: Command, output: &mut impl Write) -> Result<()>
         Command::Init(_) => unreachable!("init handled before opening"),
         Command::Append {
             path,
-            index,
+            indexes,
             options,
         } => {
             let hook = stop_at(options);
             let fault = options.fault(&hook);
+            let names = indexes.iter().map(String::as_str).collect::<Vec<_>>();
             let report = if path == Path::new("-") {
-                engine.ingest(io::stdin().lock(), index.as_deref(), fault)?
+                engine.ingest(io::stdin().lock(), names.as_slice(), fault)?
             } else {
-                engine.ingest(BufReader::new(File::open(path)?), index.as_deref(), fault)?
+                engine.ingest(BufReader::new(File::open(path)?), names.as_slice(), fault)?
             };
             writeln!(
                 output,
-                "generation={} segment={} first_row={} rows={} object_bytes={}",
+                "generation={} segment={} first_row={} rows={} indexes={} object_bytes={}",
                 report.generation,
                 report.segment,
                 report.first_row,
                 report.row_count,
+                report.indexed_columns.len(),
                 report.total_bytes_written
             )?;
         }
@@ -234,6 +237,7 @@ fn execute(path: &Path, command: Command, output: &mut impl Write) -> Result<()>
         Command::Posting {
             segment,
             literal,
+            column,
             generation,
         } => {
             let snapshot = view(
@@ -243,7 +247,8 @@ fn execute(path: &Path, command: Command, output: &mut impl Write) -> Result<()>
                     ..ReadOptions::default()
                 },
             )?;
-            let layout = snapshot.posting_layout(segment, &parse_literal(&literal)?)?;
+            let layout =
+                snapshot.posting_layout(segment, column.as_deref(), &parse_literal(&literal)?)?;
             write_posting(output, layout)?;
         }
         Command::Dictionary {
@@ -414,15 +419,16 @@ fn write_layout(output: &mut impl Write, segment: SegmentLayout) -> io::Result<(
         segment.live.sparse_blocks,
         segment.live.dense_blocks
     )?;
-    if let (Some(generation), Some(column), Some(index)) = (
-        segment.index_generation,
-        segment.index_column,
-        segment.index,
-    ) {
+    for index in &segment.indexes {
         write!(
             output,
-            " index_generation={generation} index_column={column} index_bits={} index_sparse={} index_dense={} index_bytes={}",
-            index.cardinality, index.sparse_blocks, index.dense_blocks, segment.index_bytes
+            " index_generation={} index_column={} index_bits={} index_sparse={} index_dense={} index_bytes={}",
+            index.generation,
+            index.column,
+            index.stats.cardinality,
+            index.stats.sparse_blocks,
+            index.stats.dense_blocks,
+            index.bytes
         )?;
     }
     writeln!(output)

@@ -76,9 +76,7 @@ pub(crate) fn explain(view: &Snapshot, expr: &Expr, mode: Mode) -> Result<Vec<Se
                 continue;
             }
             let name = schema.columns()[column].name();
-            let access = if mode != Mode::Scan
-                && segment.index.is_some_and(|index| index.column == column)
-            {
+            let access = if mode != Mode::Scan && segment.index_for(column).is_some() {
                 Access::Bitmap
             } else if mode == Mode::RequireIndex {
                 return Err(Error::invalid(format!(
@@ -154,13 +152,11 @@ fn run(view: &Snapshot, expr: &Expr, mode: Mode, capture_truth: bool) -> Result<
     };
     let root = view.artifacts();
     for files in &view.manifest().segments {
-        let reference = files
-            .index
-            .filter(|index| mode != Mode::Scan && requirements[index.column] > 0);
         if mode == Mode::RequireIndex
-            && requirements.iter().enumerate().any(|(index, count)| {
-                *count > 0 && reference.is_none_or(|reference| reference.column != index)
-            })
+            && requirements
+                .iter()
+                .enumerate()
+                .any(|(index, count)| *count > 0 && files.index_for(index).is_none())
         {
             return Err(Error::invalid(format!(
                 "segment {} cannot execute all terms by index",
@@ -172,23 +168,33 @@ fn run(view: &Snapshot, expr: &Expr, mode: Mode, capture_truth: bool) -> Result<
         execution.metrics.segments_read += 1;
         execution.metrics.data_bytes += data_bytes;
         execution.metrics.live_bytes += live_bytes;
-        let truth = match reference {
-            Some(reference) => {
-                let (index, index_bytes) =
-                    IndexFile::read(root, files, reference, &page.columns[reference.column])?;
+        // Load every index this query can use so a composite predicate can be
+        // answered column by column without falling back to a row scan.
+        let mut indexes = Vec::new();
+        for reference in &files.indexes {
+            if mode != Mode::Scan && requirements[reference.column] > 0 {
+                let (index, index_bytes) = IndexFile::read(
+                    root,
+                    files,
+                    *reference,
+                    &page.columns[reference.column],
+                )?;
                 execution.metrics.index_reads += 1;
                 execution.metrics.index_bytes += index_bytes;
                 execution.metrics.index_blocks_decoded += index.stats().blocks();
-                let mut evaluator = BitmapEvaluation {
-                    columns: &page.columns,
-                    live: &live,
-                    index_column: reference.column,
-                    index: &index,
-                    metrics: &mut execution.metrics,
-                };
-                evaluator.evaluate(&prepared)?
+                indexes.push((reference.column, index));
             }
-            None => scan(&prepared, &page.columns, &live, &mut execution.metrics)?,
+        }
+        let truth = if indexes.is_empty() {
+            scan(&prepared, &page.columns, &live, &mut execution.metrics)?
+        } else {
+            let mut evaluator = BitmapEvaluation {
+                columns: &page.columns,
+                live: &live,
+                indexes: &indexes,
+                metrics: &mut execution.metrics,
+            };
+            evaluator.evaluate(&prepared)?
         };
         let matched = truth.yes.cardinality();
         let rejected = truth.no.cardinality();
@@ -287,26 +293,34 @@ fn scan(
 struct BitmapEvaluation<'a> {
     columns: &'a [ColumnData],
     live: &'a Bitmap,
-    index_column: usize,
-    index: &'a ColumnIndex,
+    /// Loaded indexes ordered by column ordinal, at most one per column.
+    indexes: &'a [(usize, ColumnIndex)],
     metrics: &'a mut QueryMetrics,
 }
 
 impl BitmapEvaluation<'_> {
     fn evaluate(&mut self, expr: &Prepared<'_>) -> Result<TruthBits> {
         match expr {
-            Prepared::Leaf { column, test } if *column == self.index_column => {
-                self.index_leaf(*test)
+            Prepared::Leaf { column, test } => {
+                match self.indexes.iter().position(|(indexed, _)| indexed == column) {
+                    Some(position) => self.index_leaf(position, *column, *test),
+                    None => scan(expr, self.columns, self.live, self.metrics),
+                }
             }
-            Prepared::Leaf { .. } => scan(expr, self.columns, self.live, self.metrics),
             Prepared::Not(node) => Ok(self.evaluate(node)?.negate()),
             Prepared::And(left, right) => self.evaluate(left)?.and(&self.evaluate(right)?),
             Prepared::Or(left, right) => self.evaluate(left)?.or(&self.evaluate(right)?),
         }
     }
 
-    fn index_leaf(&mut self, test: Test<'_>) -> Result<TruthBits> {
-        let nulls = self.live.intersection(&self.index.nulls)?;
+    fn index_leaf(
+        &mut self,
+        position: usize,
+        column: usize,
+        test: Test<'_>,
+    ) -> Result<TruthBits> {
+        let index = &self.indexes[position].1;
+        let nulls = self.live.intersection(&index.nulls)?;
         if matches!(test, Test::IsNull) {
             let no = self.live.difference(&nulls)?;
             return Ok(TruthBits { yes: nulls, no });
@@ -317,10 +331,10 @@ impl BitmapEvaluation<'_> {
         if let Test::Compare(crate::Comparison::Eq, literal) = test {
             let key = match literal {
                 crate::Value::Integer(value) => Some(Key::Integer(*value)),
-                crate::Value::Text(value) => self.text_key(value),
+                crate::Value::Text(value) => self.text_key(column, value),
                 crate::Value::Null => unreachable!("NULL handled before lookups"),
             };
-            let yes = match key.and_then(|key| self.index.entries.get(&key)) {
+            let yes = match key.and_then(|key| index.entries.get(&key)) {
                 Some(posting) => self.live.intersection(posting)?,
                 None => Bitmap::empty(self.live.limit()),
             };
@@ -329,8 +343,8 @@ impl BitmapEvaluation<'_> {
         }
 
         let mut yes = Bitmap::empty(self.live.limit());
-        let dictionary = self.columns[self.index_column].dictionary();
-        for (key, posting) in &self.index.entries {
+        let dictionary = self.columns[column].dictionary();
+        for (key, posting) in &index.entries {
             self.metrics.dictionary_entries_examined += 1;
             let cell = match key {
                 Key::Integer(value) => Cell::Integer(*value),
@@ -345,12 +359,8 @@ impl BitmapEvaluation<'_> {
         Ok(TruthBits { yes, no })
     }
 
-    fn text_key(&mut self, value: &str) -> Option<Key> {
-        for (index, entry) in self.columns[self.index_column]
-            .dictionary()
-            .iter()
-            .enumerate()
-        {
+    fn text_key(&mut self, column: usize, value: &str) -> Option<Key> {
+        for (index, entry) in self.columns[column].dictionary().iter().enumerate() {
             self.metrics.dictionary_entries_examined += 1;
             if entry == value {
                 return Some(Key::Text(index as u32));

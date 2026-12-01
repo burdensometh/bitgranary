@@ -1,5 +1,6 @@
 use bitgranary::catalog::Checkpoint;
 use bitgranary::predicate::TruthCounts;
+use bitgranary::predicate::Access;
 use bitgranary::{Column, Engine, Error, Expr, Fault, Kind, Mode, ResumeToken, Schema, Value};
 use std::fs;
 use std::io::Cursor as Input;
@@ -323,11 +324,178 @@ fn building_index_on_existing_rows_uses_current_live_mask() {
     assert_eq!(snapshot.verify().unwrap().indexes, 0);
     db.build_index(1, "city", Fault::None).unwrap();
     let view = db.snapshot().unwrap();
-    assert_eq!(view.layout().unwrap()[0].index.unwrap().cardinality, 4);
+    assert_eq!(view.layout().unwrap()[0].indexes[0].stats.cardinality, 4);
     let expr = Expr::parse("city IS NULL OR city = 'east'").unwrap();
     assert_eq!(
         view.query(&expr, Mode::RequireIndex).unwrap().ids,
         vec![3, 6]
     );
     assert_eq!(snapshot.query(&expr, Mode::Scan).unwrap().ids, vec![3, 6]);
+}
+
+#[test]
+fn one_append_publishes_several_indexes_over_the_same_row_interval() {
+    let tmp = Temp::new();
+    let db = Engine::create(tmp.db(), schema()).unwrap();
+    let appended = db
+        .append(rows(), &["score", "city"], Fault::None)
+        .unwrap();
+    assert_eq!(appended.generation, 1);
+    assert_eq!(appended.segment, 1);
+    assert_eq!(appended.first_row, 1);
+    assert_eq!(appended.row_count, 6);
+    assert_eq!(appended.indexed_columns, vec![0, 1]);
+
+    let view = db.snapshot().unwrap();
+    let layout = &view.layout().unwrap()[0];
+    assert_eq!(layout.indexes.len(), 2);
+    assert_eq!(layout.indexes[0].column, "score");
+    assert_eq!(layout.indexes[1].column, "city");
+    assert_eq!(layout.indexes[0].generation, 1);
+    assert_eq!(layout.indexes[1].generation, 1);
+    assert_eq!(view.verify().unwrap().indexes, 2);
+
+    // A two-column predicate resolves every leaf to a bitmap on this segment.
+    let expr = Expr::parse("score >= 5 AND city = 'west'").unwrap();
+    let indexed = view.query(&expr, Mode::RequireIndex).unwrap();
+    let scan = view.query(&expr, Mode::Scan).unwrap();
+    assert_eq!(indexed.ids, vec![4]);
+    assert_eq!(indexed.ids, scan.ids);
+    assert_eq!(indexed.counts, scan.counts);
+    assert_eq!(indexed.metrics.index_reads, 2);
+    assert_eq!(indexed.metrics.row_evaluations, 0);
+    for plan in view.explain(&expr, Mode::RequireIndex).unwrap() {
+        assert!(plan.columns.iter().all(|(_, access)| *access == Access::Bitmap));
+    }
+}
+
+#[test]
+fn multi_index_query_covers_each_predicate_and_scan_still_agrees() {
+    let tmp = Temp::new();
+    let db = Engine::create(tmp.db(), schema()).unwrap();
+    db.append(rows(), &["score", "city"], Fault::None).unwrap();
+    // Second batch has no index; old single-column segments keep working too.
+    db.append(
+        vec![vec![8.into(), "west".into()], vec![Value::Null, "east".into()]],
+        &["score"],
+        Fault::None,
+    )
+    .unwrap();
+    db.append(
+        vec![vec![7.into(), "west".into()], vec![1.into(), Value::Null]],
+        None,
+        Fault::None,
+    )
+    .unwrap();
+    let view = db.snapshot().unwrap();
+    let layout = view.layout().unwrap();
+    assert_eq!(layout[0].indexes.len(), 2);
+    assert_eq!(layout[1].indexes.len(), 1);
+    assert_eq!(layout[2].indexes.len(), 0);
+
+    // Rows: 1 (2,east) 2 (NULL,east) 3 (5,NULL) 4 (9,west) 5 (2,west) 6 (NULL,NULL),
+    // then 7 (8,west) 8 (NULL,east), then 9 (7,west) 10 (1,NULL).
+    let expr = Expr::parse("score >= 5 AND city = 'west'").unwrap();
+    let indexed = view.query(&expr, Mode::Auto).unwrap();
+    let scan = view.query(&expr, Mode::Scan).unwrap();
+    assert_eq!(indexed.ids, vec![4, 7, 9]);
+    assert_eq!(indexed.ids, scan.ids);
+    assert_eq!(indexed.counts, scan.counts);
+    // Segment 1 reads both indexes; segment 2 its single index; segment 3 scans.
+    assert_eq!(indexed.metrics.index_reads, 3);
+    assert!(indexed.metrics.row_evaluations > 0);
+    assert!(view.query(&expr, Mode::RequireIndex).is_err());
+}
+
+#[test]
+fn interrupted_multi_index_append_keeps_old_snapshot_and_no_half_segment() {
+    let tmp = Temp::new();
+    let path = tmp.db();
+    let db = fixture(&path, Some("score"));
+
+    // Interrupt exactly between the two index artifacts: the first (score)
+    // index for the unpublished segment is already on disk, the second (city)
+    // one is not, and no manifest has been published.
+    let objects = path.join("objects");
+    let seen = std::cell::Cell::new(0);
+    let hook = |point: Checkpoint| {
+        if point != Checkpoint::BeforeIndex {
+            return Ok(());
+        }
+        let count = seen.get() + 1;
+        seen.set(count);
+        if count == 2 {
+            let names: Vec<String> = fs::read_dir(&objects)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                names.iter().any(|name| name.starts_with("index-")
+                    && name.contains("-00000000000000000002-00000000000000000002-00.v1")),
+                "first index artifact should exist: {names:?}"
+            );
+            assert!(
+                !names.iter().any(|name| name.starts_with("index-")
+                    && name.contains("-00000000000000000002-00000000000000000002-01.v1")),
+                "second index artifact must not exist yet: {names:?}"
+            );
+            return Err(Error::Interrupted(Checkpoint::BeforeIndex));
+        }
+        Ok(())
+    };
+    let failure = db.append(rows(), &["score", "city"], Fault::Hook(&hook));
+    assert!(matches!(
+        failure,
+        Err(Error::Interrupted(Checkpoint::BeforeIndex))
+    ));
+    assert_eq!(seen.get(), 2);
+
+    // The in-process snapshot still shows only generation 1 and one index.
+    let view = db.snapshot().unwrap();
+    assert_eq!(view.generation(), 1);
+    assert_eq!(view.layout().unwrap()[0].indexes.len(), 1);
+    drop(view);
+
+    // Reopening sees only the last published snapshot; the half-written
+    // segment never appears, and a clean retry publishes it at its row range.
+    drop(db);
+    let db = Engine::open(&path).unwrap();
+    let view = db.snapshot().unwrap();
+    assert_eq!(view.generation(), 1);
+    assert_eq!(view.next_row(), 7);
+    assert_eq!(view.verify().unwrap().indexes, 1);
+    let appended = db.append(rows(), &["score", "city"], Fault::None).unwrap();
+    assert_eq!(appended.first_row, 7);
+    let view = db.snapshot().unwrap();
+    assert_eq!(view.generation(), 3);
+    assert_eq!(view.verify().unwrap().indexes, 3);
+    // Segment 1 predates the city index, so Auto falls back to a scan there
+    // while still using both bitmaps on the new segment.
+    let expr = Expr::parse("score >= 5 AND city = 'west'").unwrap();
+    assert_eq!(
+        view.query(&expr, Mode::Auto).unwrap().ids,
+        view.query(&expr, Mode::Scan).unwrap().ids
+    );
+}
+
+#[test]
+fn multi_index_rewrite_and_dictionary_survive_reopen() {
+    let tmp = Temp::new();
+    let path = tmp.db();
+    let db = Engine::create(&path, schema()).unwrap();
+    db.append(rows(), &["score", "city"], Fault::None).unwrap();
+    db.delete(&[1, 6], Fault::None).unwrap();
+    drop(db);
+    let db = Engine::open(&path).unwrap();
+    let view = db.snapshot().unwrap();
+    assert_eq!(view.verify().unwrap().indexes, 2);
+    db.rewrite(1, Fault::None).unwrap();
+    let view = db.snapshot().unwrap();
+    assert_eq!(view.verify().unwrap().indexes, 2);
+    let expr = Expr::parse("score >= 5 AND city = 'west'").unwrap();
+    assert_eq!(view.query(&expr, Mode::RequireIndex).unwrap().ids, vec![4]);
+    assert_eq!(
+        view.query(&expr, Mode::Scan).unwrap().ids,
+        view.query(&expr, Mode::Auto).unwrap().ids
+    );
 }

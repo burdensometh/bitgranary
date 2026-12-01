@@ -52,10 +52,23 @@ impl Manifest {
             output.u32(segment.count);
             output.u64(segment.created);
             output.u64(segment.live);
-            output.u8(u8::from(segment.index.is_some()));
-            if let Some(reference) = segment.index {
-                output.u16(reference.column as u16);
-                output.u64(reference.generation);
+            // Tag 0/1 matches the original single-index layout so older
+            // manifests stay readable; tag 2 carries a full list.
+            match segment.indexes.as_slice() {
+                [] => output.u8(0),
+                [only] => {
+                    output.u8(1);
+                    output.u16(only.column as u16);
+                    output.u64(only.generation);
+                }
+                indexes => {
+                    output.u8(2);
+                    output.count(indexes.len())?;
+                    for reference in indexes {
+                        output.u16(reference.column as u16);
+                        output.u64(reference.generation);
+                    }
+                }
             }
         }
         frame(MANIFEST, output)
@@ -74,12 +87,23 @@ impl Manifest {
             let count = input.u32()?;
             let created = input.u64()?;
             let live = input.u64()?;
-            let index = match input.u8()? {
-                0 => None,
-                1 => Some(IndexFileRef {
+            let indexes = match input.u8()? {
+                0 => Vec::new(),
+                1 => vec![IndexFileRef {
                     column: input.u16()? as usize,
                     generation: input.u64()?,
-                }),
+                }],
+                2 => {
+                    let index_count = input.count(schema.columns().len(), 10)?;
+                    let mut indexes = Vec::with_capacity(index_count);
+                    for _ in 0..index_count {
+                        indexes.push(IndexFileRef {
+                            column: input.u16()? as usize,
+                            generation: input.u64()?,
+                        });
+                    }
+                    indexes
+                }
                 _ => return Err(input.error("invalid index presence tag")),
             };
             segments.push(SegmentFiles {
@@ -88,7 +112,7 @@ impl Manifest {
                 count,
                 created,
                 live,
-                index,
+                indexes,
             });
         }
         input.finish()?;
@@ -122,13 +146,16 @@ impl Manifest {
             if segment.live < segment.created || segment.live > self.generation {
                 return Err(Error::corrupt("invalid segment live generation"));
             }
-            if let Some(reference) = segment.index {
+            let mut previous_column = None;
+            for reference in &segment.indexes {
                 if reference.column >= self.schema.columns().len()
                     || reference.generation < segment.created
                     || reference.generation > self.generation
+                    || previous_column.is_some_and(|column| reference.column <= column)
                 {
                     return Err(Error::corrupt("invalid index manifest reference"));
                 }
+                previous_column = Some(reference.column);
             }
         }
         if self.next_row != expected_row {

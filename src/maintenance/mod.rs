@@ -63,12 +63,17 @@ pub struct SegmentLayout {
     pub first_row: RowId,
     pub data_generation: Generation,
     pub live_generation: Generation,
-    pub index_generation: Option<Generation>,
-    pub index_column: Option<String>,
     pub physical_rows: u32,
     pub live: BitmapStats,
-    pub index: Option<BitmapStats>,
-    pub index_bytes: u64,
+    pub indexes: Vec<IndexLayout>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexLayout {
+    pub generation: Generation,
+    pub column: String,
+    pub stats: BitmapStats,
+    pub bytes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,12 +88,32 @@ pub struct PostingLayout {
 }
 
 impl Snapshot {
-    /// Reports the physical blocks and visible cardinality for one value posting.
-    pub fn posting_layout(&self, segment: u64, value: &Value) -> Result<PostingLayout> {
+    /// Reports the physical blocks and visible cardinality for a posting on any
+    /// indexed column. The column must be named when more than one index exists.
+    pub fn posting_layout(
+        &self,
+        segment: u64,
+        column: Option<&str>,
+        value: &Value,
+    ) -> Result<PostingLayout> {
         let (_, files) = self.manifest().segment(segment)?;
-        let reference = files
-            .index
-            .ok_or_else(|| Error::invalid("segment has no index"))?;
+        let reference = match column {
+            Some(name) => {
+                let ordinal = self.schema().resolve(name)?;
+                files
+                    .index_for(ordinal)
+                    .ok_or_else(|| Error::invalid(format!("column {name:?} is not indexed")))?
+            }
+            None => match files.indexes.as_slice() {
+                [] => return Err(Error::invalid("segment has no index")),
+                [only] => *only,
+                _ => {
+                    return Err(Error::invalid(
+                        "segment has several indexes; name the column to inspect",
+                    ));
+                }
+            },
+        };
         let column = &self.schema().columns()[reference.column];
         if value.kind().is_some_and(|kind| kind != column.kind()) {
             return Err(Error::invalid(
@@ -138,26 +163,26 @@ impl Snapshot {
                 first_row: files.first_row,
                 data_generation: files.created,
                 live_generation: files.live,
-                index_generation: None,
-                index_column: None,
                 physical_rows: files.count,
                 live: live.stats(),
-                index: None,
-                index_bytes: 0,
+                indexes: Vec::new(),
             };
-            if let Some(reference) = files.index {
+            if !files.indexes.is_empty() {
                 let (page, _) = read_segment(self.artifacts(), files, self.schema())?;
-                let (index, bytes) = IndexFile::read(
-                    self.artifacts(),
-                    files,
-                    reference,
-                    &page.columns[reference.column],
-                )?;
-                entry.index_generation = Some(reference.generation);
-                entry.index_column =
-                    Some(self.schema().columns()[reference.column].name().to_owned());
-                entry.index = Some(index.stats());
-                entry.index_bytes = bytes;
+                for reference in &files.indexes {
+                    let (index, bytes) = IndexFile::read(
+                        self.artifacts(),
+                        files,
+                        *reference,
+                        &page.columns[reference.column],
+                    )?;
+                    entry.indexes.push(IndexLayout {
+                        generation: reference.generation,
+                        column: self.schema().columns()[reference.column].name().to_owned(),
+                        stats: index.stats(),
+                        bytes,
+                    });
+                }
             }
             layout.push(entry);
         }
@@ -180,40 +205,52 @@ pub(crate) fn delete_rows(
     Ok((live, removed))
 }
 
-pub(crate) fn rewrite_index(
+pub(crate) fn rewrite_indexes(
     root: &Path,
     schema: &Schema,
     files: &SegmentFiles,
     generation: Generation,
-) -> Result<(IndexFileRef, RewriteReport)> {
-    let existing = files
-        .index
-        .ok_or_else(|| Error::invalid("segment has no index to rewrite"))?;
+) -> Result<(Vec<IndexFileRef>, RewriteReport)> {
+    if files.indexes.is_empty() {
+        return Err(Error::invalid("segment has no index to rewrite"));
+    }
     let (page, _) = read_segment(root, files, schema)?;
     let (live, _) = LiveFile::read(root, files)?;
-    let column = &page.columns[existing.column];
-    let (index, previous_bytes) = IndexFile::read(root, files, existing, column)?;
-    let compacted = index.compact(&live)?;
-    compacted.verify(column, &live)?;
-    let reference = IndexFileRef {
-        generation,
-        column: existing.column,
-    };
-    let artifact_bytes = IndexFile::write(
-        &root.join(files.index_path_for(reference)),
-        files.id,
-        reference,
-        column,
-        &compacted,
-    )?;
+    // Recompress every index in the same generation so the segment keeps one
+    // consistent set of postings over its unchanged logical row interval.
+    let mut references = Vec::with_capacity(files.indexes.len());
+    let mut previous_bytes = 0;
+    let mut artifact_bytes = 0;
+    let mut layout = BitmapStats::default();
+    for existing in &files.indexes {
+        let column = &page.columns[existing.column];
+        let (index, index_bytes) = IndexFile::read(root, files, *existing, column)?;
+        let compacted = index.compact(&live)?;
+        compacted.verify(column, &live)?;
+        let reference = IndexFileRef {
+            generation,
+            column: existing.column,
+        };
+        let bytes = IndexFile::write(
+            &root.join(files.index_path_for(reference)),
+            files.id,
+            reference,
+            column,
+            &compacted,
+        )?;
+        previous_bytes += index_bytes;
+        artifact_bytes += bytes;
+        layout.accumulate(compacted.stats());
+        references.push(reference);
+    }
     let report = RewriteReport {
         generation,
         segment: files.id,
         previous_bytes,
         artifact_bytes,
-        layout: compacted.stats(),
+        layout,
     };
-    Ok((reference, report))
+    Ok((references, report))
 }
 
 pub(crate) fn remove_obsolete<'a>(
