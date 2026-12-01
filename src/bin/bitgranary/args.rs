@@ -64,6 +64,11 @@ pub(super) enum Command {
     SweepPlan {
         keep: usize,
     },
+    Export {
+        generation: Generation,
+        path: PathBuf,
+        options: WriteOptions,
+    },
 }
 
 #[derive(Clone, Copy, Default)]
@@ -218,6 +223,16 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<Command> {
                 keep: options.keep.unwrap_or(1),
             }
         }
+        "export" => {
+            let generation = input.value("generation")?;
+            let path = PathBuf::from(input.word("export directory")?);
+            let options = input.write_options(false, false, Change::Export)?.fault;
+            Command::Export {
+                generation,
+                path,
+                options,
+            }
+        }
         _ => return Err(invalid(format!("unknown command {name:?}"))),
     };
     Ok(command)
@@ -268,6 +283,7 @@ enum Change {
     Delete,
     Sweep,
     Preview,
+    Export,
 }
 
 impl Change {
@@ -281,7 +297,7 @@ impl Change {
             }
             Checkpoint::BeforeSweep | Checkpoint::DuringSweep => matches!(self, Self::Sweep),
             Checkpoint::AfterArtifacts | Checkpoint::BeforePublish | Checkpoint::AfterPublish => {
-                !matches!(self, Self::Sweep)
+                !matches!(self, Self::Sweep | Self::Preview)
             }
         }
     }

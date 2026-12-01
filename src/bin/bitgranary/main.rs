@@ -35,6 +35,7 @@ Commands:
   rewrite <seg>             Recompress the segment's index
   sweep [--keep <n>]        Reclaim files unreachable from retained generations
   sweep-plan [--keep <n>]   Inspect currently reclaimable files and sizes
+  export <gen> <dir>        Copy one retained generation into a fresh database
 
 Read options: --generation <n>, --mode auto|scan|index (query, explain, cursor)
 Write fault controls: --interrupt <point> (return 75), --stop <point> (exit 86)";
@@ -309,6 +310,23 @@ fn execute(path: &Path, command: Command, output: &mut impl Write) -> Result<()>
         }
         Command::SweepPlan { keep } => {
             write_sweep_plan(output, engine.preview_sweep(keep)?)?;
+        }
+        Command::Export {
+            generation,
+            path,
+            options,
+        } => {
+            let hook = stop_at(options);
+            let report = engine.export(generation, &path, options.fault(&hook))?;
+            writeln!(
+                output,
+                "generation={} next_row={} segments={} objects={} bytes={}",
+                report.generation,
+                report.next_row,
+                report.segments,
+                report.objects,
+                report.bytes_written
+            )?;
         }
     }
     Ok(())

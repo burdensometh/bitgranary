@@ -1,8 +1,10 @@
 //! Durable generations, exclusive database handles and read leases.
 mod disk;
+mod export;
 mod manifest;
 mod write;
 
+pub use export::ExportReport;
 pub use write::{AppendReport, Checkpoint, Fault};
 
 use crate::predicate::{self, SegmentPlan, TruthResult};

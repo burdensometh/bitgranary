@@ -71,7 +71,7 @@ pub enum Fault<'a> {
 }
 
 impl Fault<'_> {
-    fn reach(self, point: Checkpoint) -> Result<()> {
+    pub(super) fn reach(self, point: Checkpoint) -> Result<()> {
         match self {
             Self::Interrupt(target) if target == point => Err(Error::Interrupted(point)),
             Self::Hook(hook) => hook(point),

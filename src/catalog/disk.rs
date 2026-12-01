@@ -171,7 +171,7 @@ impl Storage {
     }
 }
 
-fn manifest_name(generation: Generation) -> String {
+pub(super) fn manifest_name(generation: Generation) -> String {
     format!("manifest-{generation:020}.v1")
 }
 

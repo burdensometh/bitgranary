@@ -30,6 +30,7 @@ db=$(mktemp -d)/demo
 "$bin" "$db" verify
 "$bin" "$db" sweep-plan --keep 2
 "$bin" "$db" sweep --keep 2
+"$bin" "$db" export 1 "$(dirname "$db")/snapshot"
 ~~~
 
 TSV input is headerless and follows schema order. `append -` reads standard input. An unescaped `\\N` is NULL. Text supports escaped tab, line feed, carriage return and backslash. Column identifiers are ASCII and case-sensitive. SQL keywords are case-insensitive. Text literals use single quotes, with doubled quotes for a literal quote. Text comparison uses Rust's UTF-8 string order. Predicates support `= != <> < <= > >=`, inclusive `BETWEEN`, `IS [NOT] NULL`, parentheses and `NOT`, `AND`, `OR` in decreasing precedence.
@@ -42,7 +43,14 @@ A writer synchronizes new immutable artifacts and a manifest before replacing `C
 
 Use `--generation <n>` on read commands to read a retained generation. A CLI cursor continuation has the form `v1:<generation>:<last-row>`. Use the same expression and pass the received token with `--from`. In-process cursors hold their snapshot open. A serialized token identifies a position in a retained generation. `sweep --keep <n>` preserves the latest generation, the requested recent history and active in-process leases.
 
-The public library entry points are `Engine::create`, `Engine::open`, `append`, `ingest`, `build_index`, `delete`, `rewrite` and `sweep`. Read via `snapshot` or `snapshot_at`, then use `query`, `classify`, `explain`, `row`, `cursor`, `verify` or layout inspection. `Engine::resume` reloads a retained cursor position.
+The public library entry points are `Engine::create`, `Engine::open`, `append`, `ingest`, `build_index`, `delete`, `rewrite`, `sweep` and `export`. Read via `snapshot` or `snapshot_at`, then use `query`, `classify`, `explain`, `row`, `cursor`, `verify` or layout inspection. `Engine::resume` reloads a retained cursor position.
+
+## Exporting a generation
+
+`export <generation> <directory>` copies one readable retained generation into a new, independent database directory that another process can open with the normal entry points. The exported manifest is the source generation's own, so it keeps that generation's logical row numbering, live bitmap, column data, index results and next available row ID. The selected artifacts are leased for the whole export, so appends, deletes and sweeps in the source engine do not change what the target contains. Only artifacts reachable from the chosen manifest are copied; nothing from a newer generation leaks in.
+
+The target is openable only once its `CURRENT` head is published last. A process exit before publication leaves a partial directory that reports `No such file or directory` when opened; running the same export again resumes it, completing any missing files and leaving existing identical copies in place, then publishes. An existing target that is not this export's own partial output is never overwritten: a completed database and any unrelated non-empty directory are both refused. Publication checkpoints `after-artifacts`, `before-publish` and `after-publish` apply to export.
+
 
 ## Controlled interruption
 
