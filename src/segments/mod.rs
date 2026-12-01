@@ -6,7 +6,7 @@ mod schema;
 mod text;
 
 pub use dictionary::{DictionaryEntry, DictionaryLayout};
-pub use schema::{Column, Kind, Schema, Value};
+pub use schema::{Column, IntWidth, Kind, Schema, Value};
 pub use text::read_rows;
 
 pub(crate) use artifact::{

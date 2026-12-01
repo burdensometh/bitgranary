@@ -75,8 +75,8 @@ fn parse_field(field: &str, kind: Kind) -> Result<Value> {
     match kind {
         Kind::Integer => {
             let value = field
-                .parse::<i32>()
-                .map_err(|_| Error::invalid("expected a v1 integer"))?;
+                .parse::<i64>()
+                .map_err(|_| Error::invalid("expected a signed 64-bit integer"))?;
             Ok(Value::Integer(value))
         }
         Kind::Text => {

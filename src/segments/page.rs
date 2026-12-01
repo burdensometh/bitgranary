@@ -2,11 +2,31 @@ use crate::wire::{Decoder, Encoder, MAX_PAYLOAD_BYTES, frame, unframe};
 use crate::{Error, Result, RowId};
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Column, Kind, Schema, Value};
+use super::{Column, IntWidth, Kind, Schema, Value};
 
 const MAGIC: [u8; 4] = *b"BGSG";
 const MISSING: u32 = u32::MAX;
+// Physical integer column tags. 1 is the original 32-bit layout; 3 marks the
+// signed 64-bit layout. 2 remains the text column tag. Old readers that only
+// know 1/2 reject tag 3 instead of misreading it.
+pub(crate) const INT32_TAG: u8 = 1;
+pub(crate) const INT64_TAG: u8 = 3;
 pub(crate) const MAX_ROWS: u32 = 262_144;
+
+pub(crate) fn int_physical_tag(width: IntWidth) -> u8 {
+    match width {
+        IntWidth::I32 => INT32_TAG,
+        IntWidth::I64 => INT64_TAG,
+    }
+}
+
+pub(crate) fn int_width_from_tag(tag: u8, input: &Decoder<'_>) -> Result<IntWidth> {
+    match tag {
+        INT32_TAG => Ok(IntWidth::I32),
+        INT64_TAG => Ok(IntWidth::I64),
+        _ => Err(input.error("unknown integer physical tag")),
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ColumnPage {
@@ -34,7 +54,10 @@ impl ColumnPage {
             .columns()
             .iter()
             .map(|column| match column.kind() {
-                Kind::Integer => Builder::Integer(Vec::with_capacity(rows.len())),
+                Kind::Integer => Builder::Integer {
+                    values: Vec::with_capacity(rows.len()),
+                    width: column.int_width(),
+                },
                 Kind::Text => Builder::Text {
                     dictionary: Vec::new(),
                     ids: BTreeMap::new(),
@@ -107,7 +130,7 @@ impl ColumnPage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cell<'a> {
     Null,
-    Integer(i32),
+    Integer(i64),
     Text(&'a str),
 }
 
@@ -123,7 +146,10 @@ impl Cell<'_> {
 
 #[derive(Clone, Debug)]
 pub(crate) enum ColumnData {
-    Integer(Vec<Option<i32>>),
+    Integer {
+        width: IntWidth,
+        values: Vec<Option<i64>>,
+    },
     Text {
         dictionary: Vec<String>,
         codes: Vec<u32>,
@@ -131,17 +157,18 @@ pub(crate) enum ColumnData {
 }
 
 impl ColumnData {
-    pub fn kind(&self) -> Kind {
+    /// Physical width tag carried by a segment column payload.
+    pub fn physical_tag(&self) -> u8 {
         match self {
-            Self::Integer(_) => Kind::Integer,
-            Self::Text { .. } => Kind::Text,
+            Self::Integer { width, .. } => int_physical_tag(*width),
+            Self::Text { .. } => Kind::Text.tag(),
         }
     }
 
     pub fn value(&self, position: u32) -> Result<Cell<'_>> {
         let position = position as usize;
         match self {
-            Self::Integer(values) => match values.get(position) {
+            Self::Integer { values, .. } => match values.get(position) {
                 Some(Some(value)) => Ok(Cell::Integer(*value)),
                 Some(None) => Ok(Cell::Null),
                 None => Err(Error::corrupt("integer row position outside column")),
@@ -163,25 +190,30 @@ impl ColumnData {
                 .get(position as usize)
                 .copied()
                 .filter(|code| *code != MISSING),
-            Self::Integer(_) => None,
+            Self::Integer { .. } => None,
         }
     }
 
     pub fn dictionary(&self) -> &[String] {
         match self {
             Self::Text { dictionary, .. } => dictionary,
-            Self::Integer(_) => &[],
+            Self::Integer { .. } => &[],
         }
     }
 
     fn encode(&self, output: &mut Encoder) -> Result<()> {
-        output.u8(self.kind().tag());
+        output.u8(self.physical_tag());
         match self {
-            Self::Integer(values) => {
+            Self::Integer { width, values } => {
                 for value in values {
                     output.u8(u8::from(value.is_some()));
                     if let Some(number) = value {
-                        output.i32(*number);
+                        match width {
+                            IntWidth::I32 => output.i32(i32::try_from(*number).map_err(|_| {
+                                Error::corrupt("i32 page holds a value outside its domain")
+                            })?),
+                            IntWidth::I64 => output.i64(*number),
+                        }
                     }
                 }
             }
@@ -199,24 +231,45 @@ impl ColumnData {
     }
 
     fn decode(input: &mut Decoder<'_>, schema: &Column, count: u32) -> Result<Self> {
-        let kind = Kind::from_tag(input.u8()?, input)?;
+        let tag = input.u8()?;
+        let kind = Kind::from_tag(tag, input).or_else(|_| {
+            // Text uses tag 2; the widened integer layout uses tag 3.
+            if tag == INT64_TAG {
+                Ok(Kind::Integer)
+            } else {
+                Err(input.error("unknown column type"))
+            }
+        })?;
         if kind != schema.kind() {
             return Err(input.error("column type differs from schema"));
         }
         match kind {
             Kind::Integer => {
+                let width = int_width_from_tag(tag, input)?;
                 if input.remaining() < count as usize {
                     return Err(input.error("truncated integer column"));
                 }
+                // Present cells carry one presence byte plus the numeric payload.
                 let mut values = Vec::with_capacity(count as usize);
                 for _ in 0..count {
                     values.push(match input.u8()? {
                         0 if schema.nullable() => None,
-                        1 => Some(input.i32()?),
+                        1 => {
+                            let number = match width {
+                                IntWidth::I32 => i64::from(input.i32()?),
+                                IntWidth::I64 => input.i64()?,
+                            };
+                            // A legacy 32-bit page must still satisfy the retained
+                            // generation's 32-bit column contract.
+                            if width == IntWidth::I32 {
+                                schema.check_integer(number)?;
+                            }
+                            Some(number)
+                        }
                         _ => return Err(input.error("invalid integer presence tag")),
                     });
                 }
-                Ok(Self::Integer(values))
+                Ok(Self::Integer { width, values })
             }
             Kind::Text => {
                 let count_dictionary = input.count(count as usize, 4)?;
@@ -264,7 +317,10 @@ impl ColumnData {
 }
 
 enum Builder {
-    Integer(Vec<Option<i32>>),
+    Integer {
+        values: Vec<Option<i64>>,
+        width: IntWidth,
+    },
     Text {
         dictionary: Vec<String>,
         ids: BTreeMap<String, u32>,
@@ -275,20 +331,29 @@ enum Builder {
 impl Builder {
     fn header_size(&self) -> usize {
         match self {
-            Self::Integer(_) => 1,
+            Self::Integer { .. } => 1,
             Self::Text { .. } => 5,
         }
     }
 
     fn push(&mut self, value: Value) -> usize {
         match (self, value) {
-            (Self::Integer(values), Value::Null) => {
+            (Self::Integer { values, .. }, Value::Null) => {
                 values.push(None);
                 1
             }
-            (Self::Integer(values), Value::Integer(value)) => {
+            (
+                Self::Integer {
+                    values,
+                    width,
+                },
+                Value::Integer(value),
+            ) => {
                 values.push(Some(value));
-                5
+                match width {
+                    IntWidth::I32 => 5,
+                    IntWidth::I64 => 9,
+                }
             }
             (Self::Text { codes, .. }, Value::Null) => {
                 codes.push(MISSING);
@@ -318,7 +383,7 @@ impl Builder {
 
     fn finish(self) -> ColumnData {
         match self {
-            Self::Integer(values) => ColumnData::Integer(values),
+            Self::Integer { values, width } => ColumnData::Integer { width, values },
             Self::Text {
                 dictionary, codes, ..
             } => ColumnData::Text { dictionary, codes },

@@ -6,6 +6,37 @@ use std::fmt;
 pub(crate) const MAX_COLUMNS: usize = 64;
 const MAX_COLUMN_BYTES: usize = 64;
 const MAX_ENUM_VALUES: usize = 4096;
+// Marks the optional trailing width feature section in an encoded schema.
+const FEATURE_MAGIC: u32 = 0x46_57_49_36; // ASCII "FWI6", little-endian on the wire.
+
+/// Physical width of an integer column's signed domain.
+///
+/// `I32` columns honor the original v1 32-bit contract: writes outside
+/// `i32::MIN..=i32::MAX` are rejected. `I64` columns accept the full signed
+/// 64-bit domain. The width is a schema property; existing 32-bit segments
+/// remain readable after a column is widened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IntWidth {
+    I32,
+    I64,
+}
+
+impl IntWidth {
+    pub(crate) fn feature_tag(self) -> u8 {
+        match self {
+            Self::I32 => 4,
+            Self::I64 => 8,
+        }
+    }
+
+    pub(crate) fn from_feature_tag(tag: u8, input: &Decoder<'_>) -> Result<Self> {
+        match tag {
+            4 => Ok(Self::I32),
+            8 => Ok(Self::I64),
+            _ => Err(input.error("unknown integer width feature")),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -42,7 +73,7 @@ impl fmt::Display for Kind {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Value {
     Null,
-    Integer(i32),
+    Integer(i64),
     Text(String),
 }
 
@@ -58,6 +89,12 @@ impl Value {
 
 impl From<i32> for Value {
     fn from(value: i32) -> Self {
+        Self::Integer(i64::from(value))
+    }
+}
+
+impl From<i64> for Value {
+    fn from(value: i64) -> Self {
         Self::Integer(value)
     }
 }
@@ -73,11 +110,23 @@ pub struct Column {
     name: String,
     kind: Kind,
     nullable: bool,
+    width: IntWidth,
     domain: Option<BTreeSet<String>>,
 }
 
 impl Column {
     pub fn new(name: impl Into<String>, kind: Kind, nullable: bool) -> Result<Self> {
+        Self::with_width(name, kind, nullable, IntWidth::I32)
+    }
+
+    /// Declares a column with an explicit integer width. Text columns always use `I32`
+    /// as a placeholder; the width only governs integer columns.
+    pub fn with_width(
+        name: impl Into<String>,
+        kind: Kind,
+        nullable: bool,
+        width: IntWidth,
+    ) -> Result<Self> {
         let name = name.into();
         let mut bytes = name.bytes();
         if name.len() > MAX_COLUMN_BYTES
@@ -98,6 +147,11 @@ impl Column {
             name,
             kind,
             nullable,
+            width: if kind == Kind::Integer {
+                width
+            } else {
+                IntWidth::I32
+            },
             domain: None,
         })
     }
@@ -138,6 +192,17 @@ impl Column {
         self.nullable
     }
 
+    /// Signed width of an integer column. Returns `I32` for non-integer columns.
+    pub fn int_width(&self) -> IntWidth {
+        self.width
+    }
+
+    pub(crate) fn set_int_width(&mut self, width: IntWidth) {
+        if self.kind == Kind::Integer {
+            self.width = width;
+        }
+    }
+
     pub fn enum_values(&self) -> Option<&BTreeSet<String>> {
         self.domain.as_ref()
     }
@@ -149,9 +214,22 @@ impl Column {
                 "unexpected type or NULL in column {}",
                 self.name
             ))),
+            Value::Integer(number) => self.check_integer(*number),
             Value::Text(text) => self.check_text(text),
-            _ => Ok(()),
+            Value::Null => unreachable!("NULL matched by an earlier arm"),
         }
+    }
+
+    pub(crate) fn check_integer(&self, number: i64) -> Result<()> {
+        if self.width == IntWidth::I32
+            && !(i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&number)
+        {
+            return Err(Error::invalid(format!(
+                "integer is outside the 32-bit domain of column {}",
+                self.name
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) fn check_text(&self, text: &str) -> Result<()> {
@@ -201,6 +279,10 @@ impl Schema {
         &self.columns
     }
 
+    pub(crate) fn columns_mut(&mut self) -> &mut [Column] {
+        &mut self.columns
+    }
+
     pub fn resolve(&self, name: &str) -> Result<usize> {
         self.columns
             .iter()
@@ -232,6 +314,18 @@ pub(crate) fn encode_schema(output: &mut Encoder, schema: &Schema) -> Result<()>
                 output.text(label)?;
             }
         }
+    }
+    // Trailing feature section, introduced for integer width. It starts with a
+    // fixed magic so it can never be confused with legacy manifests, which end
+    // immediately after the column list. Width bytes are 4 (i32), 8 (i64) or
+    // 0 (text placeholder).
+    output.u32(FEATURE_MAGIC);
+    output.count(schema.columns.len())?;
+    for column in &schema.columns {
+        output.u8(match column.kind {
+            Kind::Integer => column.width.feature_tag(),
+            Kind::Text => 0,
+        });
     }
     Ok(())
 }
@@ -267,7 +361,31 @@ pub(crate) fn decode_schema(input: &mut Decoder<'_>) -> Result<Schema> {
             }
             Column::enumeration(name, nullable, domain)
         };
-        columns.push(column.map_err(|err| input.error(&err.to_string()))?);
+        let column = column.map_err(|err| input.error(&err.to_string()))?;
+        columns.push(column);
+    }
+    // The schema sits inside the manifest payload, so bytes after the column list
+    // normally belong to segment references. A legacy schema ends exactly at the
+    // columns; a widened schema is followed by the self-describing feature magic,
+    // which we detect by peeking without consuming any segment bytes.
+    if input.remaining() < 4 || input.peek_u32()? != FEATURE_MAGIC {
+        return Schema::new(columns).map_err(|err| input.error(&err.to_string()));
+    }
+    input.u32()?; // consume the feature magic
+    let features = input.count(MAX_COLUMNS, 1)?;
+    if features != count {
+        return Err(input.error("schema feature section width differs from columns"));
+    }
+    for column in &mut columns {
+        let tag = input.u8()?;
+        match column.kind {
+            Kind::Integer => {
+                let width = IntWidth::from_feature_tag(tag, input)?;
+                column.set_int_width(width);
+            }
+            Kind::Text if tag == 0 => {}
+            Kind::Text => return Err(input.error("width feature on a text column")),
+        }
     }
     Schema::new(columns).map_err(|err| input.error(&err.to_string()))
 }

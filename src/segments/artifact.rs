@@ -1,5 +1,5 @@
 use super::{ColumnData, ColumnPage, Schema};
-use crate::bitmap::{Bitmap, ColumnIndex};
+use crate::bitmap::{Bitmap, ColumnIndex, KeyEncoding};
 use crate::wire::{Encoder, frame, read, unframe, write_new};
 use crate::{Error, Generation, Result, RowId};
 use std::path::{Path, PathBuf};
@@ -127,12 +127,14 @@ impl IndexFile {
         {
             return Err(input.error("identity differs from manifest"));
         }
-        if input.u8()? != column.kind().tag() {
-            return Err(input.error("column type differs from segment"));
+        let encoding = KeyEncoding::from_tag(input.u8()?, &input)?;
+        let column_encoding = KeyEncoding::from_column(column);
+        if encoding != column_encoding {
+            return Err(input.error("index key encoding differs from segment column"));
         }
         let index = ColumnIndex::decode(
             &mut input,
-            column.kind(),
+            encoding,
             files.count,
             column.dictionary().len(),
         )?;
@@ -147,11 +149,16 @@ impl IndexFile {
         column: &ColumnData,
         index: &ColumnIndex,
     ) -> Result<u64> {
+        if KeyEncoding::from_column(column) != index.encoding() {
+            return Err(Error::invalid(
+                "index key encoding does not match its column",
+            ));
+        }
         let mut output = Encoder::default();
         output.u64(id);
         output.u64(reference.generation);
         output.u16(reference.column as u16);
-        output.u8(column.kind().tag());
+        output.u8(index.encoding().tag());
         index.encode(&mut output)?;
         let bytes = frame(INDEX, output)?;
         write_new(path, &bytes)?;

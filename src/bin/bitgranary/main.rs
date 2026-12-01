@@ -31,6 +31,7 @@ Commands:
   schema                    Inspect declared columns and enum labels
   generations               Print retained generation numbers
   build-index <seg> <col>   Build or replace one segment's index
+  expand <col>              Widen an integer column to signed 64-bit
   delete <id,id,...>        Mark rows in one segment dead
   rewrite <seg>             Recompress the segment's index
   sweep [--keep <n>]        Reclaim files unreachable from retained generations
@@ -282,6 +283,11 @@ fn execute(path: &Path, command: Command, output: &mut impl Write) -> Result<()>
                 engine.build_index(segment, &column, options.fault(&hook))?,
             )?;
         }
+        Command::Expand { column, options } => {
+            let hook = stop_at(options);
+            let generation = engine.expand_integer(&column, options.fault(&hook))?;
+            writeln!(output, "generation={generation} column={column} width=i64")?;
+        }
         Command::Delete { rows, options } => {
             let hook = stop_at(options);
             let report = engine.delete(&rows, options.fault(&hook))?;
@@ -379,6 +385,13 @@ fn write_column(output: &mut impl Write, column: &Column) -> io::Result<()> {
         column.kind(),
         column.nullable()
     )?;
+    if let bitgranary::Kind::Integer = column.kind() {
+        let width = match column.int_width() {
+            bitgranary::IntWidth::I32 => "i32",
+            bitgranary::IntWidth::I64 => "i64",
+        };
+        write!(output, " width={width}")?;
+    }
     if let Some(values) = column.enum_values() {
         write!(output, " labels={values:?}")?;
     }

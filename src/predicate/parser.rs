@@ -7,7 +7,7 @@ const MAX_INPUT: usize = 32 * 1024;
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     Name(String),
-    Number(i32),
+    Number(i64),
     Text(String),
     Operator(Comparison),
     Between,
@@ -105,8 +105,8 @@ fn number(input: &str) -> std::result::Result<(usize, Token), &'static str> {
     let sign = usize::from(input.starts_with(['-', '+']));
     let len = sign + input[sign..].bytes().take_while(u8::is_ascii_digit).count();
     let value = input[..len]
-        .parse::<i32>()
-        .map_err(|_| "expected a v1 integer")?;
+        .parse::<i64>()
+        .map_err(|_| "expected a signed 64-bit integer")?;
     Ok((len, Token::Number(value)))
 }
 

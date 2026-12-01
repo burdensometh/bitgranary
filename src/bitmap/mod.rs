@@ -8,7 +8,7 @@ use container::Container;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-pub(crate) use index::{ColumnIndex, Key};
+pub(crate) use index::{ColumnIndex, Key, KeyEncoding};
 
 pub const BLOCK_BITS: u32 = 1024;
 pub const SPARSE_MAX: usize = 64;

@@ -30,6 +30,10 @@ impl Encoder {
         self.bytes.extend(value.to_le_bytes());
     }
 
+    pub fn i64(&mut self, value: i64) {
+        self.bytes.extend(value.to_le_bytes());
+    }
+
     pub fn u64(&mut self, value: u64) {
         self.bytes.extend(value.to_le_bytes());
     }
@@ -98,8 +102,21 @@ impl<'a> Decoder<'a> {
         Ok(u32::from_le_bytes(self.array()?))
     }
 
+    /// Reads the next four bytes as a little-endian u32 without consuming them.
+    pub fn peek_u32(&self) -> Result<u32> {
+        let bytes = self
+            .rest
+            .get(..4)
+            .ok_or_else(|| self.error("truncated field"))?;
+        Ok(u32::from_le_bytes(bytes.try_into().expect("four byte slice")))
+    }
+
     pub fn i32(&mut self) -> Result<i32> {
         Ok(i32::from_le_bytes(self.array()?))
+    }
+
+    pub fn i64(&mut self) -> Result<i64> {
+        Ok(i64::from_le_bytes(self.array()?))
     }
 
     pub fn u64(&mut self) -> Result<u64> {

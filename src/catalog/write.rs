@@ -4,8 +4,8 @@ use crate::maintenance::{
     self, DeleteReport, FileRole, ReclaimableFile, RewriteReport, SweepPlan, SweepReport,
 };
 use crate::segments::{
-    ColumnPage, IndexFile, IndexFileRef, LiveFile, MAX_SEGMENTS, SegmentFiles, read_rows,
-    read_segment, write_segment,
+    ColumnPage, IndexFile, IndexFileRef, IntWidth, Kind, LiveFile, MAX_SEGMENTS, SegmentFiles,
+    read_rows, read_segment, write_segment,
 };
 use crate::{Error, Generation, Result, RowId, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -172,6 +172,32 @@ impl Engine {
             row_count: page.count,
             total_bytes_written: written,
         })
+    }
+
+    /// Widens an integer column to the signed 64-bit domain.
+    ///
+    /// The change is manifest-only: existing 32-bit segments and indexes stay on
+    /// disk and remain readable under their original physical layout. Later
+    /// appends in the same column are written as 64-bit pages, so old i32 and new
+    /// i64 artifacts coexist. Rejects non-integer columns and already-wide columns.
+    pub fn expand_integer(&self, column: &str, fault: Fault<'_>) -> Result<Generation> {
+        let mut state = self.state()?;
+        let ordinal = state.latest.schema.resolve(column)?;
+        if state.latest.schema.columns()[ordinal].kind() != Kind::Integer {
+            return Err(Error::invalid(format!(
+                "column {column} is not an integer column"
+            )));
+        }
+        if state.latest.schema.columns()[ordinal].int_width() == IntWidth::I64 {
+            return Err(Error::invalid(format!(
+                "column {column} already uses the signed 64-bit domain"
+            )));
+        }
+        let mut manifest = next_manifest(&mut state)?;
+        manifest.schema.columns_mut()[ordinal].set_int_width(IntWidth::I64);
+        let generation = manifest.generation;
+        self.publish(&mut state, manifest, fault)?;
+        Ok(generation)
     }
 
     /// Builds or replaces the optional single v1 index on an existing segment.

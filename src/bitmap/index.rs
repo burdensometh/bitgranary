@@ -1,12 +1,49 @@
 use super::{Bitmap, BitmapStats};
-use crate::segments::{Cell, ColumnData, Kind};
+use crate::segments::{Cell, ColumnData, IntWidth, Kind};
 use crate::wire::{Decoder, Encoder};
 use crate::{Error, Result};
 use std::collections::BTreeMap;
 
+/// Physical key encoding of an integer index, matching the segment page tags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyEncoding {
+    I32,
+    I64,
+    Text,
+}
+
+impl KeyEncoding {
+    pub(crate) fn from_column(column: &ColumnData) -> Self {
+        match column {
+            ColumnData::Integer { width, .. } => match width {
+                IntWidth::I32 => Self::I32,
+                IntWidth::I64 => Self::I64,
+            },
+            ColumnData::Text { .. } => Self::Text,
+        }
+    }
+
+    pub(crate) fn tag(self) -> u8 {
+        match self {
+            Self::I32 => Kind::Integer.tag(),
+            Self::I64 => 3,
+            Self::Text => Kind::Text.tag(),
+        }
+    }
+
+    pub(crate) fn from_tag(tag: u8, input: &Decoder<'_>) -> Result<Self> {
+        match tag {
+            1 => Ok(Self::I32),
+            2 => Ok(Self::Text),
+            3 => Ok(Self::I64),
+            _ => Err(input.error("unknown index key encoding")),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Key {
-    Integer(i32),
+    Integer(i64),
     Text(u32),
 }
 
@@ -28,6 +65,7 @@ impl Key {
 pub(crate) struct ColumnIndex {
     pub nulls: Bitmap,
     pub entries: BTreeMap<Key, Bitmap>,
+    encoding: KeyEncoding,
 }
 
 impl ColumnIndex {
@@ -35,6 +73,7 @@ impl ColumnIndex {
         let mut index = Self {
             nulls: Bitmap::empty(domain.limit()),
             entries: BTreeMap::new(),
+            encoding: KeyEncoding::from_column(column),
         };
         for position in domain.positions() {
             match Key::from_column(column, position)? {
@@ -62,7 +101,11 @@ impl ColumnIndex {
                 entries.insert(*key, bitmap);
             }
         }
-        Ok(Self { nulls, entries })
+        Ok(Self {
+            nulls,
+            entries,
+            encoding: self.encoding,
+        })
     }
 
     pub fn stats(&self) -> BitmapStats {
@@ -97,13 +140,23 @@ impl ColumnIndex {
         Ok(())
     }
 
+    pub fn encoding(&self) -> KeyEncoding {
+        self.encoding
+    }
+
     pub fn encode(&self, output: &mut Encoder) -> Result<()> {
         self.nulls.encode(output)?;
         output.count(self.entries.len())?;
         for (key, bitmap) in &self.entries {
-            match key {
-                Key::Integer(value) => output.i32(*value),
-                Key::Text(code) => output.u32(*code),
+            match (key, self.encoding) {
+                (Key::Integer(value), KeyEncoding::I32) => {
+                    output.i32(i32::try_from(*value).map_err(|_| {
+                        Error::corrupt("i32 index holds a key outside its domain")
+                    })?)
+                }
+                (Key::Integer(value), KeyEncoding::I64) => output.i64(*value),
+                (Key::Text(code), KeyEncoding::Text) => output.u32(*code),
+                _ => return Err(Error::corrupt("index key does not match its encoding")),
             }
             bitmap.encode(output)?;
         }
@@ -112,21 +165,26 @@ impl ColumnIndex {
 
     pub fn decode(
         input: &mut Decoder<'_>,
-        kind: Kind,
+        encoding: KeyEncoding,
         limit: u32,
         dictionary_len: usize,
     ) -> Result<Self> {
         let nulls = Bitmap::decode(input, limit)?;
-        let max_keys = match kind {
-            Kind::Integer => limit as usize,
-            Kind::Text => dictionary_len,
+        let max_keys = match encoding {
+            KeyEncoding::Text => dictionary_len,
+            KeyEncoding::I32 | KeyEncoding::I64 => limit as usize,
         };
-        let number = input.count(max_keys, 12)?;
+        let key_width = match encoding {
+            KeyEncoding::I32 | KeyEncoding::Text => 4,
+            KeyEncoding::I64 => 8,
+        };
+        let number = input.count(max_keys, 8 + key_width)?;
         let mut entries = BTreeMap::new();
         for _ in 0..number {
-            let key = match kind {
-                Kind::Integer => Key::Integer(input.i32()?),
-                Kind::Text => {
+            let key = match encoding {
+                KeyEncoding::I32 => Key::Integer(i64::from(input.i32()?)),
+                KeyEncoding::I64 => Key::Integer(input.i64()?),
+                KeyEncoding::Text => {
                     let code = input.u32()?;
                     if code as usize >= dictionary_len {
                         return Err(input.error("posting key outside text dictionary"));
@@ -146,6 +204,10 @@ impl ColumnIndex {
             }
             entries.insert(key, bitmap);
         }
-        Ok(Self { nulls, entries })
+        Ok(Self {
+            nulls,
+            entries,
+            encoding,
+        })
     }
 }

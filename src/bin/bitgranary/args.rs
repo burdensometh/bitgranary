@@ -49,6 +49,10 @@ pub(super) enum Command {
         column: String,
         options: WriteOptions,
     },
+    Expand {
+        column: String,
+        options: WriteOptions,
+    },
     Delete {
         rows: Vec<RowId>,
         options: WriteOptions,
@@ -191,6 +195,11 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<Command> {
                 options,
             }
         }
+        "expand" => {
+            let column = input.text("integer column")?;
+            let options = input.write_options(false, false, Change::Expand)?.fault;
+            Command::Expand { column, options }
+        }
         "delete" => {
             let text = input.text("comma-separated row IDs")?;
             let rows = text
@@ -265,6 +274,7 @@ fn parse_mode(value: &str) -> Result<Mode> {
 enum Change {
     Append,
     Index,
+    Expand,
     Delete,
     Sweep,
     Preview,

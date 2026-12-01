@@ -19,7 +19,7 @@ fn malformed_values_and_unknown_columns_fail_before_execution() {
         "",
         "city=",
         "city='unterminated",
-        "city = 2147483648",
+        "city = 9223372036854775808",
         "score >= -",
         "(score=2",
         "score=3 score=4",

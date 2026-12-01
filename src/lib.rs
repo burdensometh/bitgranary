@@ -16,7 +16,7 @@ use std::io;
 pub use catalog::{Engine, Fault, Snapshot};
 pub use cursor::{Cursor, CursorPage, ResumeToken};
 pub use predicate::{Bound, Comparison, Expr, Mode, QueryResult, Truth};
-pub use segments::{Column, Kind, Schema, Value};
+pub use segments::{Column, IntWidth, Kind, Schema, Value};
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub type RowId = u64;

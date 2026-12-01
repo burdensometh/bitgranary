@@ -1,6 +1,10 @@
 # BitGranary
 
-BitGranary is an embedded Rust database for exact filtering of immutable column segments. Each segment contains signed 32-bit integers, dictionary-encoded UTF-8 text and NULLs. A segment can carry one v1 bitmap index. Queries can combine indexed and unindexed terms, while a full row scan provides a second execution path over the same snapshot.
+BitGranary is an embedded Rust database for exact filtering of immutable column segments. Each segment contains signed integers (32-bit by default, widenable to signed 64-bit), dictionary-encoded UTF-8 text and NULLs. A segment can carry one v1 bitmap index. Queries can combine indexed and unindexed terms, while a full row scan provides a second execution path over the same snapshot.
+
+## Integer width and mixed generations
+
+Integer columns start on the original signed 32-bit contract. `Engine::expand_integer` (CLI: `expand <column>`) widens one integer column to the signed 64-bit domain by publishing a schema-only generation: existing i32 segment pages and bitmap indexes stay on disk and remain readable, so widening never rewrites historical segments. Subsequent appends write i64 pages and indexes, and old i32 artifacts coexist with new i64 artifacts in the same snapshot. Writes to a column still on the 32-bit contract that fall outside `i32::MIN..=i32::MAX` are rejected as a whole batch before any generation becomes visible. Retained generations always interpret their own manifests, so an old generation keeps its 32-bit semantics even after the live head has been widened. Comparison and range query entry points are unchanged; true/false/unknown classification across the i32 boundary, negative values and NULLs is identical for scan and bitmap execution.
 
 ## Run on Linux
 
@@ -22,6 +26,7 @@ db=$(mktemp -d)/demo
 "$bin" "$db" query "score >= 8 AND city = 'west'"
 "$bin" "$db" classify "score >= 8 AND city = 'west'" --mode scan
 "$bin" "$db" cursor "score >= 8" 2
+"$bin" "$db" expand score
 "$bin" "$db" delete 2,4
 "$bin" "$db" rewrite 1
 "$bin" "$db" layout
@@ -32,7 +37,7 @@ db=$(mktemp -d)/demo
 "$bin" "$db" sweep --keep 2
 ~~~
 
-TSV input is headerless and follows schema order. `append -` reads standard input. An unescaped `\\N` is NULL. Text supports escaped tab, line feed, carriage return and backslash. Column identifiers are ASCII and case-sensitive. SQL keywords are case-insensitive. Text literals use single quotes, with doubled quotes for a literal quote. Text comparison uses Rust's UTF-8 string order. Predicates support `= != <> < <= > >=`, inclusive `BETWEEN`, `IS [NOT] NULL`, parentheses and `NOT`, `AND`, `OR` in decreasing precedence.
+TSV input is headerless and follows schema order. `append -` reads standard input. An unescaped `\\N` is NULL. Text supports escaped tab, line feed, carriage return and backslash. Column identifiers are ASCII and case-sensitive. SQL keywords are case-insensitive. Text literals use single quotes, with doubled quotes for a literal quote. Text comparison uses Rust's UTF-8 string order. Numeric TSV fields and predicate literals parse as signed 64-bit integers; values outside a column's declared width are rejected at write time. Predicates support `= != <> < <= > >=`, inclusive `BETWEEN`, `IS [NOT] NULL`, parentheses and `NOT`, `AND`, `OR` in decreasing precedence.
 
 Only TRUE rows enter a `query` result. `classify` prints the sorted row IDs in all three truth groups. Deleted rows are excluded from all groups. In `auto` mode an indexed leaf can use postings alongside other leaves that scan. `scan` evaluates the whole expression per live row. `index` requires every leaf in each segment to have index coverage. Execution metrics count actual artifact bytes loaded, containers decoded, dictionary entries examined, live row evaluations and result IDs produced. `posting` reports physical and live cardinalities for a single index value and shows the width and encoding of each occupied block.
 
@@ -42,7 +47,7 @@ A writer synchronizes new immutable artifacts and a manifest before replacing `C
 
 Use `--generation <n>` on read commands to read a retained generation. A CLI cursor continuation has the form `v1:<generation>:<last-row>`. Use the same expression and pass the received token with `--from`. In-process cursors hold their snapshot open. A serialized token identifies a position in a retained generation. `sweep --keep <n>` preserves the latest generation, the requested recent history and active in-process leases.
 
-The public library entry points are `Engine::create`, `Engine::open`, `append`, `ingest`, `build_index`, `delete`, `rewrite` and `sweep`. Read via `snapshot` or `snapshot_at`, then use `query`, `classify`, `explain`, `row`, `cursor`, `verify` or layout inspection. `Engine::resume` reloads a retained cursor position.
+The public library entry points are `Engine::create`, `Engine::open`, `append`, `ingest`, `build_index`, `expand_integer`, `delete`, `rewrite` and `sweep`. Read via `snapshot` or `snapshot_at`, then use `query`, `classify`, `explain`, `row`, `cursor`, `verify` or layout inspection. `Engine::resume` reloads a retained cursor position.
 
 ## Controlled interruption
 
